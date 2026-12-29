@@ -1,10 +1,17 @@
-"""Sign up, log in, unsubscribe."""
+"""Sign up, log in (email or Google), unsubscribe."""
+import base64
+import hashlib
 import hmac
+import json
+import os
+import secrets
 import threading
 import time
+from urllib.parse import quote, urlencode
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -35,7 +42,7 @@ def _ip(request: Request) -> str:
     return (request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "?"))
 
 
-def _after_signup(user_id: int):
+def _after_signup(user_id: int, method: str = "email"):
     """Welcome email to the customer + "new user" notice to the admin, in the background so signing up is never slowed down."""
     def work():
         db = SessionLocal()
@@ -43,7 +50,7 @@ def _after_signup(user_id: int):
             u = db.query(models.User).filter(models.User.id == user_id).first()
             if u:
                 es.send_sait_welcome_email(u, db)
-                es.send_admin_new_user(u, db, "email")
+                es.send_admin_new_user(u, db, method)
         except Exception as e:
             print(f"[email] after-signup error: {e}")
         finally:
@@ -76,6 +83,93 @@ def login(user_data: schemas.UserLogin, request: Request, db: Session = Depends(
     if not user or not auth.verify_password(user_data.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     return {"access_token": auth.create_access_token({"sub": str(user.id)}), "token_type": "bearer", "user": user}
+
+
+# ───────────────────────────── Sign in with Google ─────────────────────────────
+# Needs GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in the backend .env; redirect URI in Google Cloud: <API_URL>/auth/google/callback.
+def _g_ready() -> bool:
+    return bool(os.getenv("GOOGLE_CLIENT_ID") and os.getenv("GOOGLE_CLIENT_SECRET"))
+
+
+def _g_redirect() -> str:
+    return es.api_url() + "/auth/google/callback"
+
+
+def _safe_next(n: str) -> str:
+    return n if isinstance(n, str) and n.startswith("/") and not n.startswith("//") and "\\" not in n else "/"
+
+
+def _state_make(nxt: str) -> str:
+    body = base64.urlsafe_b64encode(json.dumps({"n": nxt, "t": int(time.time())}).encode()).decode().rstrip("=")
+    return f"{body}.{hmac.new(auth.SECRET_KEY.encode(), body.encode(), hashlib.sha256).hexdigest()[:32]}"
+
+
+def _state_read(state: str):
+    try:
+        body, sig = state.split(".", 1)
+        if not hmac.compare_digest(sig, hmac.new(auth.SECRET_KEY.encode(), body.encode(), hashlib.sha256).hexdigest()[:32]):
+            return None
+        d = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        return _safe_next(d["n"]) if time.time() - int(d["t"]) < 900 else None
+    except Exception:
+        return None
+
+
+@router.get("/config")
+def config():
+    """Tells the login page whether to show the Google button."""
+    return {"google": _g_ready()}
+
+
+@router.get("/google/start")
+def google_start(next: str = "/"):
+    if not _g_ready():
+        return RedirectResponse(f"{es.frontend_url()}/login?error=google_off")
+    q = urlencode({"client_id": os.getenv("GOOGLE_CLIENT_ID"), "redirect_uri": _g_redirect(), "response_type": "code", "scope": "openid email profile",
+                   "state": _state_make(_safe_next(next)), "prompt": "select_account"})
+    return RedirectResponse("https://accounts.google.com/o/oauth2/v2/auth?" + q)
+
+
+@router.get("/google/callback")
+def google_callback(request: Request, code: str = "", state: str = "", error: str = "", db: Session = Depends(get_db)):
+    back = es.frontend_url()
+    nxt = _state_read(state)
+    if error or not code or nxt is None or not _g_ready():
+        return RedirectResponse(f"{back}/login?error=google")
+    try:
+        with httpx.Client(timeout=15) as c:
+            tk = c.post("https://oauth2.googleapis.com/token", data={"code": code, "client_id": os.getenv("GOOGLE_CLIENT_ID"), "client_secret": os.getenv("GOOGLE_CLIENT_SECRET"),
+                                                                       "redirect_uri": _g_redirect(), "grant_type": "authorization_code"})
+            tk.raise_for_status()
+            ui = c.get("https://openidconnect.googleapis.com/v1/userinfo", headers={"Authorization": "Bearer " + tk.json()["access_token"]})
+            ui.raise_for_status()
+            info = ui.json()
+    except Exception as e:
+        print(f"[auth] google sign-in failed: {e}")
+        return RedirectResponse(f"{back}/login?error=google")
+    email = str(info.get("email") or "").strip().lower()
+    if not email or not info.get("email_verified"):
+        return RedirectResponse(f"{back}/login?error=google")
+    user = db.query(models.User).filter(models.User.email == email).first()
+    created = False
+    if not user:
+        name = " ".join(str(info.get("name") or email.split("@")[0]).split())[:80]
+        user = models.User(name=name, email=email, password_hash=auth.hash_password(secrets.token_urlsafe(32)), marketing_ok=False, signup_source="sayit-google")
+        db.add(user)
+        try:
+            db.commit()
+            created = True
+        except IntegrityError:
+            db.rollback()
+            user = db.query(models.User).filter(models.User.email == email).first()
+        if user:
+            db.refresh(user)
+    if not user:
+        return RedirectResponse(f"{back}/login?error=google")
+    if created:
+        _after_signup(user.id, "Google")
+    token = auth.create_access_token({"sub": str(user.id)})
+    return RedirectResponse(f"{back}/login#token={token}&next={quote(nxt, safe='')}")
 
 
 @router.get("/me", response_model=schemas.UserOut)

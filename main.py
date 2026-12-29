@@ -22,7 +22,7 @@ _front = os.getenv("FRONTEND_URL", "https://sayitai.tech").rstrip("/")
 _origins = {_front, _front.replace("://", "://www.")}
 if os.getenv("DEV_ORIGINS"):
     _origins |= {o.strip() for o in os.getenv("DEV_ORIGINS").split(",") if o.strip()}     # e.g. http://localhost:3000 while developing
-app.add_middleware(CORSMiddleware, allow_origins=sorted(_origins), allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=sorted(_origins), allow_credentials=True, allow_methods=["*"], allow_headers=["*"], expose_headers=["Retry-After"])
 
 app.include_router(auth_routes.router)
 app.include_router(voice_model.router)

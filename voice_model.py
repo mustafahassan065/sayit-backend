@@ -11,8 +11,9 @@ voices:     voice_approved.json (optional) = {"approved": ["heather_f", "george_
 tuning:    VM_SPEED_SCALE (multiplier on every speaking speed, default 1.0), VM_STRESS_CAPS=0 (no capitals for stress on v3), VM_TAGS=0 (no v3 emotion tag),
            VM_END_PUNCT=0 (never add a final full stop), VM_VOICE_<KEY>=<voice id> (swap one voice id without editing code, e.g. VM_VOICE_LILY_F)
 guests:     /voice-model/demo = the first free sentence without any account (1 per browser, anonymous id + IP limits); the second free sentence needs the normal site sign-up (/free).
-top-ups:    VM_TOPUP_LINK (Stripe Payment Link for the extra-characters pack), VM_TOPUP_CHARS (characters per pack, default 500), VM_TOPUP_PRICE (label shown, default $2.99), VM_TOPUP_PRICE_ID (optional Stripe price id to verify)
-            the Payment Link must redirect to  https://sayitai.tech/?topup=1&session_id={CHECKOUT_SESSION_ID}
+top-ups:    VM_PACKS="cents:characters,..." (default 199:5000,499:15000,799:30000 = 5 / 15 / 30 minutes; 1 minute = VM_CHARS_PER_MIN characters, default 1000). The three Stripe Payment Links
+            are pasted in the frontend; each must redirect to  https://sayitai.tech/?topup=1&session_id={CHECKOUT_SESSION_ID}  (the pack is recognised by the amount paid).
+limits:     VM_MAX_CHARS (default 1000, one generation for a subscriber), free preview = first 250 characters, VM_RATE_COUNT / VM_RATE_IP_COUNT (new generations per 10 minutes; replays never count)
 streaming:  the page asks for stream=true: the server analyses the sentence, then the browser plays the recording while ElevenLabs is still generating it.
            If you use nginx add  proxy_buffering off;  for /voice-model/stream (the code also sends X-Accel-Buffering: no). VM_STREAM_SECRET (optional, signs the short-lived stream links; default CRON_SECRET)
 optional:  ELEVENLABS_MODEL (default eleven_v4; also eleven_v4_turbo, eleven_v3, eleven_multilingual_v2), VM_USD_PER_CREDIT (default 0.0003 = $0.30 per 1,000 credits, only for the cost log),
@@ -57,12 +58,14 @@ router = APIRouter(prefix="/voice-model", tags=["voice-model"])
 
 # ══════════════════════════════════════════════════ CONFIG ══════════════════════════════════════════════════
 CONFIG = {
-    "maxChars": 250,
+    "maxChars": int(os.getenv("VM_MAX_CHARS", "1000")),   # members: characters in one generation (a longer text is asked to be split)
+    "freeChars": 250,                        # guests and free accounts: the first 250 characters are voiced as a free preview
+    "charsPerMinute": int(os.getenv("VM_CHARS_PER_MIN", "1000")),   # only to show the balance as minutes (about 1,000 characters of speech = 1 minute)
     "freeSentences": 2,                      # in total: 1 anonymous demo + 1 after sign-up (the demo counts)
     "demoSentences": 1,                      # without any account
     "demoPerIpDay": int(os.getenv("VM_DEMO_PER_IP_DAY", "12")),   # anonymous demos allowed per IP per day
     "dailyChars": 1000,                      # paid plans (weekly and monthly): characters of NEW audio per day (UTC)
-    "rateLimit": {"count": 8, "seconds": 600},   # per IP (and per browser id): generations per window
+    "rateLimit": {"count": int(os.getenv("VM_RATE_COUNT", "40")), "ipCount": int(os.getenv("VM_RATE_IP_COUNT", "120")), "seconds": 600},   # NEW generations per window (per person / per IP). Replays never count.
     "freeIpUsersPerDay": 5,                  # max different accounts that may use the free sentences from one IP per day
     "freeDailyGens": int(os.getenv("VM_FREE_DAILY_GENS", "400")),   # site-wide daily cap for free demos (spending protection)
     "usdPerCredit": float(os.getenv("VM_USD_PER_CREDIT", "0.0003")),   # only for the cost log
@@ -252,8 +255,8 @@ def _aware(dt):
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def _err(status, code):
-    raise HTTPException(status_code=status, detail=code)
+def _err(status, code, headers=None):
+    raise HTTPException(status_code=status, detail=code, headers=headers)
 
 
 def _ip(request: Request):
@@ -261,13 +264,26 @@ def _ip(request: Request):
     return (fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "")) or "?"
 
 
-def _clean(sentence):
-    s = " ".join(str(sentence or "").split())
+def _clean(sentence, limit=None):
+    s = " ".join(str(sentence or "").split())[:20000]
     if not s:
         _err(400, "empty")
-    if len(s) > CONFIG["maxChars"]:
+    if limit and len(s) > limit:
         _err(400, "too_long")
     return s
+
+
+def _preview(text):
+    """Guests and free accounts hear the first 250 characters (cut at the end of a sentence or at a word)."""
+    n = CONFIG["freeChars"]
+    if len(text) <= n:
+        return text
+    cut = text[:n]
+    m = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    if m >= n // 2:
+        return cut[:m + 1]
+    sp = cut.rfind(" ")
+    return cut[:sp] if sp > 0 else cut
 
 
 def _hash(text):
@@ -289,6 +305,21 @@ def _rate_ok(key, count=None, seconds=None):
         hits.append(now)
         _rate[key] = hits
         return True
+
+
+def _rate_wait(key):
+    """Seconds until the oldest hit of this window expires (what the customer is told to wait)."""
+    now, win = time.time(), CONFIG["rateLimit"]["seconds"]
+    with _rate_lock:
+        hits = [t for t in _rate.get(key, []) if now - t < win]
+    return max(1, min(win, int(win - (now - min(hits))) + 1)) if hits else 1
+
+
+def _rate_guard(*pairs):
+    """pairs of (key, allowed). Only NEW generations are counted; the caller does not call this for a replay."""
+    for key, cnt in pairs:
+        if not _rate_ok(key, cnt):
+            _err(429, "rate_limited", {"Retry-After": str(_rate_wait(key))})
 
 
 _http = {"c": None}
@@ -938,9 +969,15 @@ def _tts(shaped, voice, model, settings):
         with open(path, "rb") as f:
             return f.read(), True, 0.0
     print(f"[voice-model] ElevenLabs request: model={model} voice={voice} settings={json.dumps(settings)} text={json.dumps(shaped, ensure_ascii=False)}")
-    r = _client().post(f"https://api.elevenlabs.io/v1/text-to-speech/{voice}", params={"output_format": "mp3_44100_128"},
-                       headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
-                       json={"text": shaped, "model_id": model, "voice_settings": settings}, timeout=45)
+    for attempt in range(3):                                   # a busy moment at ElevenLabs (429 / 503) is retried quietly, then given up
+        r = _client().post(f"https://api.elevenlabs.io/v1/text-to-speech/{voice}", params={"output_format": "mp3_44100_128"},
+                           headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
+                           json={"text": shaped, "model_id": model, "voice_settings": settings}, timeout=45)
+        if r.status_code in (429, 503) and attempt < 2:
+            print(f"[voice-model] ElevenLabs busy ({r.status_code}), retrying")
+            time.sleep(1.5 * (attempt + 1))
+            continue
+        break
     if r.status_code in (400, 404) and "voice" in r.text.lower():
         raise _VoiceMissing(f"elevenlabs {r.status_code}: {r.text[:200]}  (a Voice Library voice such as Heather must first be added to your account: elevenlabs.io/voices/{voice} > Add to my voices)")
     if r.status_code >= 300 or not r.content:
@@ -1263,16 +1300,16 @@ def demo(b: DemoIn, request: Request, db: Session = Depends(get_db)):
     anon = _anon(b.anon)
     if not anon:
         _err(400, "bad_request")
-    text = _clean(b.sentence)
+    text = _preview(_clean(b.sentence))
     ctx, vc = _opts(b.context, b.voice)
     ip = _ip(request)
-    if not _rate_ok("anon:" + anon) or not _rate_ok("ip:" + ip):
-        _err(429, "rate_limited")
     h = _hash(f"{text}|{ctx}")
     used = _demo_used(db, anon)
     prev = _opts(b.fromCtx, vc)[0]
     if b.fromCtx and prev != ctx and _hash(f"{text}|{prev}") in used:
         h = _hash(f"{text}|{prev}")                  # context correction of the demo sentence just heard: free
+    if h not in used:                                # a replay of a sentence already heard never meets the rate limit
+        _rate_guard(("anon:" + anon, CONFIG["rateLimit"]["count"]), ("ip:" + ip, CONFIG["rateLimit"]["ipCount"]))
     if h not in used:
         if len(used) >= CONFIG["demoSentences"]:
             _err(401, "login_required")
@@ -1292,11 +1329,9 @@ def demo(b: DemoIn, request: Request, db: Session = Depends(get_db)):
 
 @router.post("/free")
 def free(b: FreeIn, request: Request, user=Depends(get_current_user), db: Session = Depends(get_db)):
-    text = _clean(b.sentence)
+    text = _preview(_clean(b.sentence))
     ctx, vc = _opts(b.context, b.voice)
     ip = _ip(request)
-    if not _rate_ok(f"user:{user.id}") or not _rate_ok("ip:" + ip):
-        _err(429, "rate_limited")
     h = _hash(f"{text}|{ctx}")
     used = _free_used(db, user, b.anon)
     prev = _opts(b.fromCtx, vc)[0]
@@ -1304,6 +1339,8 @@ def free(b: FreeIn, request: Request, user=Depends(get_current_user), db: Sessio
     correction = bool(h_prev and h_prev in used)         # same sentence, another context, right after hearing it: free
     if correction:
         h = h_prev
+    if h not in used:                                # a replay of a free sentence never meets the rate limit
+        _rate_guard((f"user:{user.id}", CONFIG["rateLimit"]["count"]), ("ip:" + ip, CONFIG["rateLimit"]["ipCount"]))
     if h not in used and len(used) >= CONFIG["freeSentences"]:
         _err(402, "free_used")
     if h not in used:
@@ -1339,7 +1376,7 @@ def prepare(b: PrepIn, request: Request):
     """Quietly analyses a sentence while the visitor is still on the page (after they stop typing), so the analysis is already done when they press
     Say It. It counts nothing and generates no audio; the result is cached. Limited per IP."""
     text = " ".join(str(b.sentence or "").split())
-    if not text or len(text) > CONFIG["maxChars"] or not _rate_ok("prep:" + _ip(request), 24, 600):
+    if not text or len(text) > CONFIG["freeChars"] or not _rate_ok("prep:" + _ip(request), 60, 600):
         return {"ok": False}
     ctx, vc = _opts(b.context, b.voice)
     try:
@@ -1425,11 +1462,26 @@ def _free_left(db, user, anon=None):
     return max(0, CONFIG["freeSentences"] - len(_free_used(db, user, anon)))
 
 
-def _topup_pack():
-    try:
-        return max(1, int(os.getenv("VM_TOPUP_CHARS", "500")))
-    except ValueError:
-        return 500
+def _packs():
+    """Extra-time packs: VM_PACKS="price in cents:characters,..."  default $1.99 = 5 min, $4.99 = 15 min, $7.99 = 30 min (1 minute = about 1,000 characters)."""
+    out = []
+    for part in os.getenv("VM_PACKS", "199:5000,499:15000,799:30000").split(","):
+        try:
+            cents, chars = (int(x) for x in part.strip().split(":"))
+        except ValueError:
+            continue
+        out.append({"cents": cents, "chars": chars, "minutes": max(1, round(chars / CONFIG["charsPerMinute"])), "price": f"${cents / 100:.2f}"})
+    return out or [{"cents": 199, "chars": 5000, "minutes": 5, "price": "$1.99"}]
+
+
+def _pack_for(cents):
+    """The characters a payment is worth: an exact pack, or (another price) in proportion to the middle pack."""
+    ps = _packs()
+    for p in ps:
+        if p["cents"] == cents:
+            return p["chars"], p["price"]
+    base = ps[len(ps) // 2]
+    return max(1, int(cents * base["chars"] / base["cents"])), f"${cents / 100:.2f}"
 
 
 def _topup_balance(db, user):
@@ -1449,8 +1501,8 @@ def _me(db, user, anon=None):
         "cancelAtPeriodEnd": bool(row.cancel_at_period_end) if row else False,
         "usedToday": _used_today(db, user), "dailyLimit": CONFIG["dailyChars"], "resetsAt": int(tomorrow.timestamp() * 1000),
         "maxChars": CONFIG["maxChars"], "freeLeft": _free_left(db, user, anon), "voicePref": _voice_pref(db, user),
-        "topupLeft": _topup_balance(db, user),
-        "topup": {"chars": _topup_pack(), "price": os.getenv("VM_TOPUP_PRICE", "$2.99"), "link": os.getenv("VM_TOPUP_LINK", "")},
+        "topupLeft": _topup_balance(db, user), "charsPerMinute": CONFIG["charsPerMinute"], "freeChars": CONFIG["freeChars"],
+        "packs": [{"minutes": p["minutes"], "chars": p["chars"], "price": p["price"]} for p in _packs()],
     }
 
 
@@ -1477,17 +1529,13 @@ def topup_claim(b: TopupClaimIn, user=Depends(get_current_user), db: Session = D
         email = ((cs.get("customer_details") or {}).get("email") or cs.get("customer_email") or "").lower()
         if not same_user and email != (user.email or "").lower():
             _err(403, "not_yours")
-        want = os.getenv("VM_TOPUP_PRICE_ID")
-        qty = 0
-        for it in _stripe("GET", f"/checkout/sessions/{sid}/line_items").get("data", []):
-            if want and (it.get("price") or {}).get("id") != want:
-                continue
-            qty += int(it.get("quantity") or 1)
-        if qty <= 0:
+        cents = int(cs.get("amount_total") or 0)
+        if cents <= 0:
             _err(402, "not_paid")
-        db.add(VmTopup(user_id=user.id, session_id=sid, chars=qty * _topup_pack()))
+        chars, price = _pack_for(cents)               # which pack was bought is read from the amount paid
+        db.add(VmTopup(user_id=user.id, session_id=sid, chars=chars))
         db.commit()
-        _mail("topup", user.id, key=sid[-12:], chars=qty * _topup_pack(), price=os.getenv("VM_TOPUP_PRICE", "") if qty == 1 else "")
+        _mail("topup", user.id, key=sid[-12:], chars=chars, price=price)
     except HTTPException:
         raise
     except Exception as e:
@@ -1580,13 +1628,11 @@ class GenIn(BaseModel):
 
 @router.post("/generate")
 def generate(b: GenIn, request: Request, user=Depends(get_current_user), db: Session = Depends(get_db)):
-    text = _clean(b.sentence)
+    text = _clean(b.sentence, CONFIG["maxChars"])
     ctx, vc = _opts(b.context, b.voice)
     row = _refresh(db, db.query(VmSub).filter(VmSub.user_id == user.id).first())
     if not _active(row):
         _err(402, "no_subscription")
-    if not _rate_ok(f"user:{user.id}"):
-        _err(429, "rate_limited")
     h = _hash(f"{text}|{ctx}")          # a different context is new audio, so it counts again; switching the voice for the same sentence is free
     today = _today()
     seen = lambda hh: db.query(VmGen).filter(VmGen.kind == "member", VmGen.user_id == user.id, VmGen.text_hash == hh, VmGen.created_at >= today).first()
@@ -1594,6 +1640,8 @@ def generate(b: GenIn, request: Request, user=Depends(get_current_user), db: Ses
     prev = _opts(b.fromCtx, vc)[0]
     if not repeat and b.fromCtx and prev != ctx:
         repeat = seen(_hash(f"{text}|{prev}"))          # correcting the context of a sentence just heard is free
+    if not repeat:                                   # replays are free and never meet the rate limit
+        _rate_guard((f"user:{user.id}", CONFIG["rateLimit"]["count"]))
     used = _used_today(db, user)
     daily_left = max(0, CONFIG["dailyChars"] - used)
     bal = _topup_balance(db, user)
@@ -1648,9 +1696,15 @@ def stream(t: str = "", db: Session = Depends(get_db)):
         _err(502, "unavailable")
     try:
         c = _client()
-        r = c.send(c.build_request("POST", f"https://api.elevenlabs.io/v1/text-to-speech/{vid}/stream", params={"output_format": "mp3_44100_128"},
-                                   headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
-                                   json={"text": shaped, "model_id": model, "voice_settings": settings}), stream=True)
+        for attempt in range(2):                               # one quiet retry when ElevenLabs is momentarily busy
+            r = c.send(c.build_request("POST", f"https://api.elevenlabs.io/v1/text-to-speech/{vid}/stream", params={"output_format": "mp3_44100_128"},
+                                       headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
+                                       json={"text": shaped, "model_id": model, "voice_settings": settings}), stream=True)
+            if r.status_code in (429, 503) and attempt == 0:
+                r.close()
+                time.sleep(1.5)
+                continue
+            break
     except Exception as e:
         print(f"[voice-model] stream failed: {e}")
         refund()

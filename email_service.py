@@ -47,6 +47,15 @@ def smtp_configured():
 SAIT_FROM = f"{_env('FROM_NAME', BRAND)} <{_env('FROM_EMAIL') or _env('SMTP_USER') or 'info@sayitai.tech'}>"
 
 
+def _founder_url() -> str:
+    return _env("WHATSAPP_URL", "https://wa.me/17786366633")
+
+
+URL_VOICE_AI = "https://voicecontrol.tech/"
+URL_ACADEMY = "https://voicecontrol.tech/academy"
+URL_BOOK = "https://www.sevilvelsha.com/voice-control-book"
+
+
 def _first_name(full: str) -> str:
     parts = (full or "").strip().split()
     if not parts:
@@ -147,24 +156,33 @@ def _link(path: str) -> str:
     return frontend_url() + (path if path.startswith("/") else "/" + path)
 
 
-def _shell(inner: str, user: models.User = None, promo: bool = False) -> str:
+def _logo() -> str:
+    """The website logo, centred: the golden seals, a thin gold line, SAYIT AI and the tagline. The words are real text, so the logo reads even if images are blocked."""
+    return (f'<div style="padding:34px 0 0;text-align:center;">'
+            f'<table role="presentation" align="center" cellpadding="0" cellspacing="0" style="margin:0 auto;"><tr>'
+            f'<td style="padding:0 14px 0 0;vertical-align:middle;"><img src="{frontend_url()}/say-it-ai-seals.png" width="84" height="53" alt="" style="display:block;border:0;width:84px;height:53px;"></td>'
+            f'<td style="border-left:1px solid {_GOLD};padding:2px 0 2px 14px;text-align:left;vertical-align:middle;">'
+            f'<p style="font-family:{_SERIF};font-size:30px;font-weight:700;color:#08391f;margin:0;line-height:1.05;">{BRAND}</p>'
+            f'<p style="font-family:{_SERIF};font-size:15px;font-style:italic;color:{_GOLD};margin:4px 0 0;">Every voice matters.</p>'
+            f'</td></tr></table></div>')
+
+
+def _shell(inner: str, user: models.User = None, promo: bool = False, logo: bool = True, footer: bool = True) -> str:
     unsub = (f'&nbsp;&middot;&nbsp;<a href="{unsub_link(user.id)}" style="color:{_FAINT};text-decoration:none;">Unsubscribe from tips and offers</a>'
              if (user is not None and promo) else "")
-    return f"""<!DOCTYPE html>
-<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
-<body style="margin:0;padding:0;background:{_BG};font-family:{_SERIF};">
-  <div style="max-width:560px;margin:0 auto;padding:0 24px 40px;">
-    <div style="padding:36px 0 0;">
-      <p style="font-family:{_SERIF};font-size:30px;font-weight:700;color:#08391f;margin:0;line-height:1.1;">{BRAND}</p>
-      <p style="font-family:{_SERIF};font-size:15px;font-style:italic;color:{_GOLD};margin:4px 0 0;">Every voice matters.</p>
-    </div>
-{inner}
-    <div style="border-top:1px solid {_LINE};margin-top:12px;padding:22px 0 0;text-align:center;">
+    foot = f"""    <div style="border-top:1px solid {_LINE};margin-top:12px;padding:22px 0 0;text-align:center;">
       <p style="font-size:12px;color:{_FAINT};margin:0;font-family:{_SANS};line-height:1.7;">
         {BRAND} &middot; One sentence. One button.<br>
         Questions? <a href="mailto:{support_email()}" style="color:{_FAINT};">{support_email()}</a>{unsub}
       </p>
-    </div>
+    </div>""" if footer else ""
+    return f"""<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
+<body style="margin:0;padding:0;background:{_BG};font-family:{_SERIF};">
+  <div style="max-width:560px;margin:0 auto;padding:0 24px 40px;">
+{_logo() if logo else ""}
+{inner}
+{foot}
   </div>
 </body></html>"""
 
@@ -181,27 +199,28 @@ def _hello(user: models.User) -> str:
 
 # ───────────────────────────── customer emails ─────────────────────────────
 def send_sait_welcome_email(user: models.User, db: Session, sentence: str = "") -> bool:
-    """Welcome, sent right after registration (free account)."""
+    """Welcome, sent right after registration (free account). Short on purpose: one button and three discreet links."""
     if sait_already_sent(db, user.id, "sait_welcome"):
         return True
-    echo = ""
-    if sentence:
-        echo = (f'<p style="font-size:11px;letter-spacing:0.18em;text-transform:uppercase;color:{_FAINT};font-weight:600;margin:0 0 8px;font-family:{_SANS};">Your first sentence</p>'
-                f'<p style="font-family:{_SERIF};font-size:22px;font-style:italic;color:{_INK};line-height:1.5;margin:0 0 28px;">&ldquo;{_h.escape(sentence[:250])}&rdquo;</p>')
-    inner = f"""{_hello(user)}
-    <h1 style="font-family:{_SERIF};font-size:34px;font-weight:700;color:{_INK};margin:0 0 10px;line-height:1.15;">Welcome. Hear how it should sound.</h1>
-    <p style="font-size:16px;color:{_MUTED};margin:0 0 24px;">{BRAND} shows you how to say a sentence before you say it: the pauses, the stress and the melody that make your words land.</p>
-    <div style="height:1px;background:{_LINE};margin:0 0 28px;"></div>
-    {echo}
-    <p style="font-family:{_SERIF};font-size:20px;font-weight:700;color:{_INK};margin:0 0 6px;">How it works</p>
-    <p style="font-size:15px;color:{_MUTED};line-height:1.9;margin:0 0 28px;">
-      1. Type or paste any sentence<br>
-      2. Press Say It<br>
-      3. Hear it with the right intention, then say it the same way
-    </p>
-    <p style="font-size:15px;color:{_MUTED};line-height:1.7;margin:0 0 28px;">Your account includes 2 free sentences. Replaying a sentence is always free, and you can switch the voice at any time.</p>
-    {_button(_link(SAIT_PATH), "Open SAYIT AI &rarr;")}"""
-    return _send(user, db, "sait_welcome", f"Welcome to {BRAND}", _shell(inner, user))
+    small = f"font-family:{_SANS};font-size:13px;line-height:2;color:{_MUTED};text-decoration:none;"
+    inner = f"""
+    <div style="padding:30px 0 0;">
+      <p style="font-size:22px;color:{_INK};line-height:1.4;margin:0 0 14px;">Hi {_h.escape(_first_name(user.name))},</p>
+      <p style="font-size:26px;font-weight:700;color:{_INK};line-height:1.25;margin:0 0 14px;">Know what to say. Hear how to say it.</p>
+      <p style="font-size:16px;color:{_MUTED};line-height:1.7;margin:0 0 14px;">A job interview. A business meeting. A first date.<br>Speak with confidence when it matters most.</p>
+      <p style="font-size:16px;color:{_INK};line-height:1.7;margin:0 0 22px;"><i>One sentence. One button.</i><br>Your first two sentences are free.</p>
+      {_button(_link(SAIT_PATH), "Try SAYIT AI &rarr;")}
+      <p style="font-family:{_SANS};font-size:11px;letter-spacing:0.18em;text-transform:uppercase;color:{_FAINT};font-weight:600;margin:22px 0 4px;text-align:center;">Discover more</p>
+      <p style="margin:0 0 24px;text-align:center;">
+        <a href="{URL_VOICE_AI}" style="{small}">Voice Control AI &mdash; Analyze your voice &rarr;</a><br>
+        <a href="{URL_ACADEMY}" style="{small}">Voice Control Academy &mdash; Train your voice &rarr;</a><br>
+        <a href="{URL_BOOK}" style="{small}">Voice Control Book &mdash; Discover the science &rarr;</a>
+      </p>
+      <p style="font-size:17px;font-weight:700;color:{_INK};margin:0;">Sevil Velsha</p>
+      <p style="font-size:14px;color:{_MUTED};margin:2px 0 10px;">Founder &amp; CEO, SAYIT AI</p>
+      <p style="font-family:{_SANS};font-size:13px;margin:0;"><a href="{_founder_url()}" style="color:{_INK};">Talk to the Founder</a> <span style="color:{_FAINT};">&middot;</span> <a href="mailto:{support_email()}" style="color:{_INK};">Support</a></p>
+    </div>"""
+    return _send(user, db, "sait_welcome", f"Welcome to {BRAND}", _shell(inner, user, footer=False))
 
 
 def send_sait_subscription_email(user: models.User, db: Session, key: str, plan_label: str, price: str, renews_text: str = "") -> bool:
@@ -233,11 +252,15 @@ def send_sait_topup_email(user: models.User, db: Session, key: str, chars: int, 
     etype = f"sait_topup_{key}"[:40]
     if sait_already_sent(db, user.id, etype):
         return True
+    try:
+        mins = max(1, round(chars / max(1, int(_env("VM_CHARS_PER_MIN", "1000")))))
+    except ValueError:
+        mins = max(1, round(chars / 1000))
     inner = f"""{_hello(user)}
-    <h1 style="font-family:{_SERIF};font-size:32px;font-weight:700;color:{_INK};margin:0 0 10px;line-height:1.15;">Your extra characters are ready.</h1>
-    <p style="font-size:16px;color:{_MUTED};margin:0 0 24px;">We added <b>{chars:,}</b> characters{(' (' + _h.escape(price) + ')') if price else ''} to your account. They are used after your daily allowance and do not expire at midnight.</p>
+    <h1 style="font-family:{_SERIF};font-size:32px;font-weight:700;color:{_INK};margin:0 0 10px;line-height:1.15;">Your extra practice time is ready.</h1>
+    <p style="font-size:16px;color:{_MUTED};margin:0 0 24px;">We added <b>{mins} minutes</b> of voice generation{(' (' + _h.escape(price) + ')') if price else ''} to your account. They are used after your daily allowance, they carry over, and replaying audio is always free.</p>
     {_button(_link(SAIT_PATH), "Back to SAYIT AI &rarr;")}"""
-    return _send(user, db, etype, f"{chars:,} extra characters added to your {BRAND} account", _shell(inner, user))
+    return _send(user, db, etype, f"{mins} extra minutes added to your {BRAND} account", _shell(inner, user))
 
 
 def send_sait_free_used_email(user: models.User, db: Session) -> bool:
@@ -277,7 +300,7 @@ def send_admin_new_user(user: models.User, db: Session, method: str = "email") -
         inner = (f'<div style="padding:28px 0 8px;"><h1 style="font-family:{_SERIF};font-size:26px;color:{_INK};margin:0 0 6px;">A new user has joined {BRAND}</h1>'
                  f'<p style="font-size:15px;color:{_MUTED};margin:0 0 18px;">{_h.escape(user.name or user.email)} just created an account.</p></div>'
                  f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 24px;">{table}</table>')
-        _smtp_send(to, f"New {BRAND} user: {user.name or user.email}", _shell(inner))
+        _smtp_send(to, f"New {BRAND} user: {user.name or user.email}", _shell(inner, logo=False))
         db.add(models.EmailLog(user_id=user.id, email_type="admin_new_user", email_subject="admin: new user", status="sent"))
         db.commit()
         print(f"[email] admin_new_user -> {to}: sent")
