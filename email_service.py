@@ -1,4 +1,19 @@
+"""SAYIT AI emails, sent through SMTP (Hostinger). Nothing is hard-coded: everything comes from the backend .env file.
 
+  SMTP_HOST       smtp.hostinger.com
+  SMTP_PORT       465 (SSL)   or 587 (STARTTLS)
+  SMTP_USER       the mailbox login, e.g. info@sayitai.tech
+  SMTP_PASS       that mailbox's password
+  FROM_EMAIL      the sender address (default: SMTP_USER)
+  FROM_NAME       the sender name (default: SAYIT AI)
+  SUPPORT_EMAIL   shown in the footer and used as Reply-To (default support@sayitai.tech)
+  ADMIN_EMAIL     receives "new user" notices (set ADMIN_NOTIFY=0 to switch them off)
+  FRONTEND_URL    https://sayitai.tech        API_URL   https://api.sayitai.tech
+
+Emails: welcome (after registration) | subscription thank-you + payment summary | extra minutes | plans after the 2 free sentences (only for people who
+agreed to tips and offers) | "new user" notice to the admin. Every customer email starts with the SAYIT AI logo (the seals image is served by the website:
+FRONTEND_URL/say-it-ai-seals.png). Every email is recorded in email_log; one event never sends twice.
+"""
 import hashlib
 import hmac
 import html as _h
@@ -80,7 +95,7 @@ def _plain(html: str) -> str:
     return re.sub(r"\n\s*\n\s*\n+", "\n\n", t).strip()
 
 
-def _smtp_send(to: str, subject: str, html: str, unsubscribe: str = "") -> str:
+def _smtp_send(to: str, subject: str, html: str, unsubscribe: str = "", reply_to: str = "") -> str:
     """Sends one message. Returns its Message-ID. Raises on any SMTP problem."""
     host, user, pw = _env("SMTP_HOST", "smtp.hostinger.com"), _env("SMTP_USER"), _env("SMTP_PASS")
     port = int(_env("SMTP_PORT", "465"))
@@ -91,7 +106,7 @@ def _smtp_send(to: str, subject: str, html: str, unsubscribe: str = "") -> str:
     msg["From"] = formataddr((_env("FROM_NAME", BRAND), sender))
     msg["To"] = to
     msg["Subject"] = subject
-    msg["Reply-To"] = support_email()
+    msg["Reply-To"] = reply_to or support_email()
     msg["Message-ID"] = make_msgid(domain=sender.split("@")[-1])
     if unsubscribe:
         msg["List-Unsubscribe"] = f"<{unsubscribe}>"

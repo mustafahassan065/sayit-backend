@@ -14,6 +14,7 @@ from database import Base, engine
 Base.metadata.create_all(bind=engine)
 
 import auth_routes  # noqa: E402
+import support_chat  # noqa: E402
 import voice_model  # noqa: E402
 
 app = FastAPI(title="SAYIT AI", docs_url=None, redoc_url=None)
@@ -26,6 +27,7 @@ app.add_middleware(CORSMiddleware, allow_origins=sorted(_origins), allow_credent
 
 app.include_router(auth_routes.router)
 app.include_router(voice_model.router)
+app.include_router(support_chat.router)
 
 
 @app.get("/health")
