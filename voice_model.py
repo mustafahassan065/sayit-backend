@@ -2010,3 +2010,41 @@ def lab(secret: str = "", sentences: str = "", ctx: str = "auto", voice: str = "
             f'context <input name="ctx" value="{_html.escape(ctx)}" size="12"> model <input name="model" value="{_html.escape(mdl)}" size="18"> '
             f'<input type="hidden" name="audio" value="0"><label><input type="checkbox" name="audio" value="1"{" checked" if audio else ""}> audio</label> <label><input type="checkbox" name="matrix" value="1"{" checked" if matrix else ""}> matrix (variants, max 3 sentences, costs credits)</label> <button>Run</button></p></form>')
     return HTMLResponse(f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">{_PAGE_CSS}<h1>SAIT test bench</h1>{form}{"".join(rows)}')
+
+
+# ───────────────────────────── voice dictation (speech → text) ─────────────────────────────
+# The browser records the customer's voice and sends it here ONLY to be turned into text. Nothing is stored and ElevenLabs is never used.
+# Cost: OpenAI speech-to-text (about $0.006 per minute). Env: OPENAI_API_KEY, optional VM_TRANSCRIBE_MODEL (default whisper-1).
+_AUDIO_EXT = {"webm": "webm", "ogg": "ogg", "mp4": "m4a", "m4a": "m4a", "mpeg": "mp3", "mp3": "mp3", "wav": "wav", "x-wav": "wav"}
+
+
+@router.post("/transcribe")
+async def transcribe(request: Request):
+    key = os.getenv("OPENAI_API_KEY")
+    if not key:
+        _err(503, "unavailable")
+    ip = _ip(request)
+    if not (_rate_ok("tr:" + ip, 20, 600) and _rate_ok("tr:all", 400, 600)):
+        _err(429, "rate_limited", {"Retry-After": "60"})
+    data = await request.body()
+    if len(data) < 1000:
+        _err(400, "empty")
+    if len(data) > 6 * 1024 * 1024:
+        _err(413, "too_big")
+    ctype = (request.headers.get("content-type") or "audio/webm").split(";")[0].strip().lower()
+    ext = _AUDIO_EXT.get(ctype.split("/")[-1], "webm")
+    try:
+        async with httpx.AsyncClient(timeout=60) as c:
+            r = await c.post("https://api.openai.com/v1/audio/transcriptions", headers={"Authorization": f"Bearer {key}"},
+                             data={"model": os.getenv("VM_TRANSCRIBE_MODEL", "whisper-1"), "response_format": "json"},
+                             files={"file": (f"speech.{ext}", data, ctype or "audio/webm")})
+        if r.status_code >= 300:
+            print(f"[transcribe] openai http {r.status_code}: {r.text[:200]}")
+            _err(502, "unavailable")
+        text = str(r.json().get("text") or "").strip()
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[transcribe] failed {type(e).__name__}: {e}")
+        _err(502, "unavailable")
+    return {"text": text[:5000]}
