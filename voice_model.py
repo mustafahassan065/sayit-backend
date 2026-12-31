@@ -1136,7 +1136,8 @@ def _send_kind(es, u, db2, kind, kw):
     if kind == "free_used":
         return es.send_sait_free_used_email(u, db2)
     if kind == "sub":
-        return es.send_sait_subscription_email(u, db2, kw["key"], kw["plan"], kw["price"], kw.get("renews", ""))
+        return es.send_sait_subscription_email(u, db2, kw["key"], kw["plan"], kw["price"], kw.get("renews", ""),
+                                               chars=kw.get("chars", 1000), currency=kw.get("currency", "USD"), auto_renew=kw.get("auto", True))
     if kind == "topup":
         return es.send_sait_topup_email(u, db2, kw["key"], kw["chars"], kw.get("price", ""))
     return False
@@ -1212,7 +1213,8 @@ def _mail_sub(user, row):
         amount, per = default.split(" / ")
         price = f"{os.getenv(env, amount) if env else amount} / {per}"
         renews = _aware(row.period_end).strftime("%B %d, %Y").replace(" 0", " ") if row.period_end else ""
-        _mail("sub", user.id, key=str(row.sub_id or row.id)[-12:], plan=label, price=price, renews=renews)
+        _mail("sub", user.id, key=str(row.sub_id or row.id)[-12:], plan=label, price=price, renews=renews,
+              chars=CONFIG["dailyChars"], currency=os.getenv("VM_CURRENCY", "USD"), auto=not bool(row.cancel_at_period_end))
     except Exception as e:
         print(f"[voice-model] email sub: {e}")
 

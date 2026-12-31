@@ -8,11 +8,11 @@
   FROM_NAME       the sender name (default: SAYIT AI)
   SUPPORT_EMAIL   shown in the footer and used as Reply-To (default support@sayitai.tech)
   ADMIN_EMAIL     receives "new user" notices (set ADMIN_NOTIFY=0 to switch them off)
-  FRONTEND_URL    https://sayitai.tech        API_URL   https://api.sayitai.tech
+  SAYIT_URL       https://sayitai.tech (all email buttons and the logo)   API_URL   https://api.sayitai.tech
 
 Emails: welcome (after registration) | subscription thank-you + payment summary | extra minutes | plans after the 2 free sentences (only for people who
 agreed to tips and offers) | "new user" notice to the admin. Every customer email starts with the SAYIT AI logo (the seals image is served by the website:
-FRONTEND_URL/say-it-ai-seals.png). Every email is recorded in email_log; one event never sends twice.
+SAYIT_URL/say-it-ai-seals.png). Every email is recorded in email_log; one event never sends twice.
 """
 import hashlib
 import hmac
@@ -34,7 +34,7 @@ BRAND = "SAYIT AI"
 SAIT_PATH = "/"
 SAIT_LAST_ERROR = ""
 
-_BG, _INK, _MUTED, _FAINT, _LINE, _GOLD = "#faf6ee", "#123524", "#5d6b62", "#8a9690", "#e3d6b0", "#c39a46"
+_BG, _INK, _MUTED, _FAINT, _LINE, _GOLD = "#ffffff", "#123524", "#5d6b62", "#8a9690", "#e3d6b0", "#c39a46"
 _SERIF = "Georgia,'Times New Roman',serif"
 _SANS = "Helvetica,Arial,sans-serif"
 
@@ -45,6 +45,11 @@ def _env(name, default=""):
 
 def frontend_url():
     return _env("FRONTEND_URL", "https://sayitai.tech").rstrip("/")
+
+
+def sayit_url():
+    """The SAYIT website. Every button in the customer emails points here (never to the old voicecontrol.tech/how-to-say-it page)."""
+    return _env("SAYIT_URL", "https://sayitai.tech").rstrip("/")
 
 
 def api_url():
@@ -168,14 +173,14 @@ def _send(user: models.User, db: Session, email_type: str, subject: str, html: s
 
 # ───────────────────────────── layout ─────────────────────────────
 def _link(path: str) -> str:
-    return frontend_url() + (path if path.startswith("/") else "/" + path)
+    return sayit_url() + (path if path.startswith("/") else "/" + path)
 
 
 def _logo() -> str:
     """The website logo, centred: the golden seals, a thin gold line, SAYIT AI and the tagline. The words are real text, so the logo reads even if images are blocked."""
     return (f'<div style="padding:34px 0 0;text-align:center;">'
             f'<table role="presentation" align="center" cellpadding="0" cellspacing="0" style="margin:0 auto;"><tr>'
-            f'<td style="padding:0 14px 0 0;vertical-align:middle;"><img src="{frontend_url()}/say-it-ai-seals.png" width="84" height="53" alt="" style="display:block;border:0;width:84px;height:53px;"></td>'
+            f'<td style="padding:0 14px 0 0;vertical-align:middle;"><img src="{sayit_url()}/say-it-ai-seals.png" width="84" height="53" alt="" style="display:block;border:0;width:84px;height:53px;"></td>'
             f'<td style="border-left:1px solid {_GOLD};padding:2px 0 2px 14px;text-align:left;vertical-align:middle;">'
             f'<p style="font-family:{_SERIF};font-size:30px;font-weight:700;color:#08391f;margin:0;line-height:1.05;">{BRAND}</p>'
             f'<p style="font-family:{_SERIF};font-size:15px;font-style:italic;color:{_GOLD};margin:4px 0 0;">Every voice matters.</p>'
@@ -208,8 +213,10 @@ def _button(href: str, label: str) -> str:
 
 
 def _hello(user: models.User) -> str:
+    if not _verified_first_name(user):
+        return ""
     return (f'<div style="padding:28px 0 8px;"><p style="font-size:24px;color:{_INK};line-height:1.4;margin:0 0 12px;">'
-            f'Hi {_h.escape(_first_name(user.name))},</p></div>')
+            f'Hi {_h.escape(_verified_first_name(user))},</p></div>')
 
 
 # ───────────────────────────── customer emails ─────────────────────────────
@@ -220,7 +227,7 @@ def send_sait_welcome_email(user: models.User, db: Session, sentence: str = "") 
     small = f"font-family:{_SANS};font-size:13px;line-height:2;color:{_MUTED};text-decoration:none;"
     inner = f"""
     <div style="padding:30px 0 0;">
-      <p style="font-size:22px;color:{_INK};line-height:1.4;margin:0 0 14px;">Hi {_h.escape(_first_name(user.name))},</p>
+      {('<p style="font-size:22px;color:' + _INK + ';line-height:1.4;margin:0 0 14px;">Hi ' + _h.escape(_verified_first_name(user)) + ',</p>') if _verified_first_name(user) else ''}
       <p style="font-size:26px;font-weight:700;color:{_INK};line-height:1.25;margin:0 0 14px;">Know what to say. Hear how to say it.</p>
       <p style="font-size:16px;color:{_MUTED};line-height:1.7;margin:0 0 14px;">A job interview. A business meeting. A first date.<br>Speak with confidence when it matters most.</p>
       <p style="font-size:16px;color:{_INK};line-height:1.7;margin:0 0 22px;"><i>One sentence. One button.</i><br>Your first two sentences are free.</p>
@@ -238,29 +245,58 @@ def send_sait_welcome_email(user: models.User, db: Session, sentence: str = "") 
     return _send(user, db, "sait_welcome", f"Welcome to {BRAND}", _shell(inner, user, footer=False))
 
 
-def send_sait_subscription_email(user: models.User, db: Session, key: str, plan_label: str, price: str, renews_text: str = "") -> bool:
-    """Thank-you + confirmation + payment summary after a subscription (the paid version of the welcome). `key` makes it once per payment."""
+def _verified_first_name(user) -> str:
+    """First name only when the account really has one (not empty, not an email address). Otherwise "" and the greeting is left out."""
+    n = (getattr(user, "name", "") or "").strip()
+    if not n or "@" in n or not re.search(r"[^\W\d_]{2}", n):
+        return ""
+    return n.split()[0]
+
+
+def send_sait_subscription_email(user: models.User, db: Session, key: str, plan_label: str, price: str, renews_text: str = "",
+                                 chars: int = 1000, currency: str = "USD", auto_renew: bool = True) -> bool:
+    """Welcome + confirmation after a subscription: one sentence, one button, then the subscription facts (all dynamic). `key` makes it once per payment."""
     etype = f"sait_sub_{key}"[:40]
     if sait_already_sent(db, user.id, etype):
         return True
-    today = datetime.utcnow().strftime("%B %d, %Y").replace(" 0", " ")
-    rows = [("Plan", plan_label), ("Amount", price), ("Date", today)]
+    amount, _, per = (price or "").partition("/")
+    amount, per = amount.strip(), per.strip()
+    price_txt = f"{amount}/{per}" if per else amount
+    try:
+        chars_txt = f"{int(chars):,} characters"
+    except (TypeError, ValueError):
+        chars_txt = "1,000 characters"
+    rows = [("Weekly plan" if str(plan_label).lower().startswith("week") else f"{plan_label} plan", price_txt),
+            ("Daily allowance", chars_txt), ("Replays", "Unlimited")]
     if renews_text:
-        rows.append(("Renews", renews_text))
-    rows.append(("Included", "1,000 characters per day · unlimited replays"))
-    table = "".join(
-        f'<tr><td style="padding:10px 0;border-bottom:1px solid {_LINE};font-size:14px;color:{_MUTED};font-family:{_SANS};">{_h.escape(k)}</td>'
-        f'<td align="right" style="padding:10px 0;border-bottom:1px solid {_LINE};font-size:14px;font-weight:600;color:{_INK};font-family:{_SANS};">{_h.escape(v)}</td></tr>'
-        for k, v in rows)
-    inner = f"""{_hello(user)}
-    <h1 style="font-family:{_SERIF};font-size:34px;font-weight:700;color:{_INK};margin:0 0 10px;line-height:1.15;">Thank you.</h1>
-    <p style="font-size:16px;color:{_MUTED};margin:0 0 24px;">Your subscription is confirmed. You can use {BRAND} right now.</p>
-    <div style="height:1px;background:{_LINE};margin:0 0 24px;"></div>
-    <p style="font-size:11px;letter-spacing:0.18em;text-transform:uppercase;color:{_FAINT};font-weight:600;margin:0 0 6px;font-family:{_SANS};">Payment summary</p>
-    <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 24px;">{table}</table>
-    <p style="font-size:14px;color:{_MUTED};line-height:1.7;margin:0 0 28px;">A payment receipt is also sent by our payment provider, Stripe. You can change or cancel your plan any time in <b>My Account</b> on the {BRAND} page.</p>
-    {_button(_link(SAIT_PATH), "Open SAYIT AI &rarr;")}"""
-    return _send(user, db, etype, "Thank you. Your SAYIT AI subscription is active", _shell(inner, user))
+        rows.append(("Next renewal" if auto_renew else "Access until", renews_text))
+    cell = f"padding:11px 0;border-bottom:1px solid {_LINE};font-family:{_SANS};font-size:15px;"
+    table = "".join(f'<tr><td style="{cell}color:{_MUTED};">{_h.escape(k)}</td><td align="right" style="{cell}font-weight:600;color:{_INK};">{_h.escape(v)}</td></tr>' for k, v in rows)
+    fine = (f"Billed in {_h.escape(currency)}. Your plan renews automatically{(' every ' + _h.escape(per)) if per else ''} until you cancel. Cancel any time in Manage Subscription."
+            if auto_renew else f"Billed in {_h.escape(currency)}. Your plan is set to end and will not renew.")
+    fn = _verified_first_name(user)
+    hello = f'<p style="font-size:17px;color:{_MUTED};margin:0 0 6px;">Hi {_h.escape(fn)},</p>' if fn else ""
+    small = f"font-family:{_SANS};font-size:14px;color:{_INK};"
+    inner = f"""
+    <div style="padding:26px 0 0;text-align:center;">
+      <p style="font-family:{_SANS};font-size:11px;letter-spacing:0.18em;text-transform:uppercase;color:{_GOLD};font-weight:600;margin:0 0 10px;">One sentence. One button.</p>
+      {hello}
+      <h1 style="font-family:{_SERIF};font-size:32px;font-weight:700;color:{_INK};margin:0 0 6px;line-height:1.15;">Welcome to SAYIT!</h1>
+      <p style="font-size:17px;color:{_MUTED};margin:0 0 14px;">Thank you for joining us.</p>
+      <p style="font-size:16px;color:{_INK};line-height:1.65;margin:0 0 22px;text-align:left;">Whether you&rsquo;re preparing for a job interview, an important presentation or a meaningful conversation, SAYIT is here to help you find the right delivery.</p>
+      {_button(_link("/"), "Start Using SAYIT")}
+    </div>
+    <div style="padding:10px 0 0;">
+      <p style="font-family:{_SANS};font-size:11px;letter-spacing:0.18em;text-transform:uppercase;color:{_FAINT};font-weight:600;margin:0 0 4px;">Your subscription</p>
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 10px;border-top:2px solid {_GOLD};">{table}</table>
+      <p style="font-family:{_SANS};font-size:12px;color:{_FAINT};line-height:1.6;margin:0 0 16px;">{fine}</p>
+      <p style="margin:0 0 26px;text-align:center;"><a href="{_link('/?account=1')}" style="display:inline-block;border:1.5px solid {_INK};color:{_INK};padding:11px 26px;border-radius:999px;font-family:{_SERIF};font-size:15px;font-weight:600;text-decoration:none;">Manage Subscription</a></p>
+      <p style="font-size:16px;color:{_INK};line-height:1.65;margin:0 0 14px;">I created SAYIT to make the science of effective communication accessible to everyone. I&rsquo;m delighted to have you with us.</p>
+      <p style="font-size:18px;font-weight:700;color:{_INK};margin:0;">Sevil Velsha</p>
+      <p style="font-size:14px;color:{_MUTED};margin:2px 0 14px;">Founder &amp; CEO, SAYIT</p>
+      <p style="margin:0;"><a href="{_founder_url()}" style="{small}">Talk to the Founder</a> <span style="color:{_GOLD};">&middot;</span> <a href="mailto:{support_email()}" style="{small}">Customer Support</a></p>
+    </div>"""
+    return _send(user, db, etype, "Welcome to SAYIT — Your subscription is active", _shell(inner, user, footer=False))
 
 
 def send_sait_topup_email(user: models.User, db: Session, key: str, chars: int, price: str) -> bool:
