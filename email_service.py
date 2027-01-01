@@ -146,7 +146,7 @@ def _promo_recent(db: Session, user_id: int) -> bool:
         since = datetime.now(timezone.utc) - timedelta(hours=24)
         return db.query(func.count(models.EmailLog.id)).filter(models.EmailLog.user_id == user_id, models.EmailLog.status == "sent",
                                                                or_(models.EmailLog.email_type == "sait_free_used", models.EmailLog.email_type.like("sait_seq_%"),
-                                                                      models.EmailLog.email_type.like("sait_idle_%")), models.EmailLog.sent_at >= since).scalar() > 0
+                                                                      models.EmailLog.email_type.like("sait_idle_%"), models.EmailLog.email_type.like("sait_expired_%")), models.EmailLog.sent_at >= since).scalar() > 0
     except Exception:
         return False
 
@@ -507,3 +507,14 @@ def send_sait_idle_email(user, db, key: str) -> bool:
                          ["It has been a week since your last sentence. A few minutes of practice is all it takes to keep your delivery sharp.",
                           "Choose the sentence you need for your next interview, meeting or conversation, and hear how to say it."], "Practise a sentence", _link("/"), promo=True)
     return _send(user, db, et, "Let's get your voice back into practice", _shell(inner, user, promo=True), unsubscribe=True)
+
+
+def send_sait_expired_email(user, db, key: str) -> bool:
+    """Expired subscription: an invitation to renew. Promotional (people who agreed to tips and offers), once per ended period."""
+    et = f"sait_expired_{key}"[:50]
+    if sait_already_sent(db, user.id, et):
+        return True
+    inner = _plain_block(user, "We&rsquo;d love to have you back.",
+                         ["Your SAYIT subscription has ended, but your recordings are still in your account and replaying them is always free.",
+                          "Renew any time to keep preparing for interviews, presentations, meetings and conversations."], "Renew my subscription", _link("/#pricing"), promo=True)
+    return _send(user, db, et, "Your SAYIT subscription has ended", _shell(inner, user, promo=True), unsubscribe=True)

@@ -1453,6 +1453,19 @@ def cron_emails(secret: str = "", dry: int = 0, db: Session = Depends(get_db)):
         out["idle"] += 1
         if not dry:
             es.send_sait_idle_email(u, db, key)
+    # 4) subscription ended (not renewed): invitation to renew, once per ended period
+    for row in db.query(VmSub).filter(VmSub.period_end <= now, VmSub.period_end >= now - timedelta(days=5)).all():
+        if _active(row):
+            continue
+        u = db.query(models.User).get(row.user_id)
+        if not u or not getattr(u, "marketing_ok", False) or es._promo_recent(db, u.id):
+            continue
+        key = str(int(_aware(row.period_end).timestamp()))
+        if es.sait_already_sent(db, u.id, f"sait_expired_{key}"):
+            continue
+        out["expired"] = out.get("expired", 0) + 1
+        if not dry:
+            es.send_sait_expired_email(u, db, key)
     return out
 
 
