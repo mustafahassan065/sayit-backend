@@ -41,6 +41,7 @@ import html as _html
 import json
 import os
 import re
+import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -50,21 +51,24 @@ from typing import Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
+from difflib import SequenceMatcher
 from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import models
 from auth import get_current_user
-from database import engine, get_db
+from database import SessionLocal, engine, get_db
 
 router = APIRouter(prefix="/voice-model", tags=["voice-model"])
 
 # ══════════════════════════════════════════════════ CONFIG ══════════════════════════════════════════════════
 CONFIG = {
-    "maxChars": int(os.getenv("VM_MAX_CHARS", "1000")),   # members: characters in one generation (a longer text is asked to be split)
+    "maxChars": int(os.getenv("VM_MAX_CHARS", "20000")),  # safety limit only (a whole speech can be pasted); the real limit is the member's remaining time
+    "chunkChars": int(os.getenv("VM_CHUNK_CHARS", "700")),   # a long text is split into sections of about this size (at sentence ends) and voiced section by section
+    "recKeep": int(os.getenv("VM_REC_KEEP", "200")),         # My Recordings: the latest N non-favourite recordings are kept; favourites are kept for ever
     "freeChars": 250,                        # guests and free accounts: the first 250 characters are voiced as a free preview
     "charsPerMinute": int(os.getenv("VM_CHARS_PER_MIN", "1000")),   # only to show the balance as minutes (about 1,000 characters of speech = 1 minute)
     "freeSentences": 2,                      # in total: 1 anonymous demo + 1 after sign-up (the demo counts)
@@ -225,6 +229,34 @@ class VmTopupUse(models.Base):
     chars = Column(Integer, default=0)
 
 
+class VmRec(models.Base):
+    """My Recordings: one row per saved generation of a logged-in member. The audio file lives in a private folder (VM_REC_DIR/<user>/<id>.mp3)
+    and is only ever sent through an authenticated endpoint."""
+    __tablename__ = "vm_rec"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    gen_id = Column(Integer, index=True)
+    text_hash = Column(String, index=True)
+    title = Column(String)                                # the name the user gave (empty = the text is the title)
+    original = Column(Text)                               # what the user typed or dictated
+    spoken = Column(Text)                                 # what was voiced (after a spelling correction / chosen suggestion)
+    ctx_key = Column(String, index=True)
+    ctx_label = Column(String)
+    voice = Column(String)                                # female | male
+    duration = Column(Float)                              # seconds of audio
+    favorite = Column(Boolean, default=False, index=True)
+    src = Column(String)                                  # cache file the audio is copied from (streamed recordings)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class VmRecPref(models.Base):
+    """Per-user option: save new recordings automatically (default yes)."""
+    __tablename__ = "vm_rec_pref"
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, unique=True)
+    save = Column(Boolean, default=True)
+
+
 _INTEREST = {"romantic": "dating", "business": "leadership", "presentation": "leadership", "negotiation": "leadership", "public": "speaking_events",
              "interview": "confidence", "ielts": "confidence", "friendly": "general", "general": "general"}
 
@@ -246,7 +278,7 @@ def _note_interest(db, user_id, ctx_key):
         print(f"[voice-model] interest not saved: {e}")
 
 
-for _t in (VmGen.__table__, VmSub.__table__, VmPref.__table__, VmTopup.__table__, VmTopupUse.__table__):
+for _t in (VmGen.__table__, VmSub.__table__, VmPref.__table__, VmTopup.__table__, VmTopupUse.__table__, VmRec.__table__, VmRecPref.__table__):
     _t.create(bind=engine, checkfirst=True)
 
 
@@ -294,6 +326,83 @@ def _preview(text):
 
 def _hash(text):
     return hashlib.sha256(text.lower().encode()).hexdigest()[:32]
+
+
+def _secs(chars):
+    """Characters -> seconds of voice time (the balance is kept in characters; 1,000 characters = 60 seconds)."""
+    return int(round(max(0, chars) * 60.0 / max(1, CONFIG["charsPerMinute"])))
+
+
+_SENT = re.compile(r"(?<=[.!?\u2026])\s+")
+
+
+def _split(text, limit=None):
+    """Splits a long text into sections at sentence ends (a very long sentence at a comma or a space), each up to `limit` characters.
+    Joining the sections with one space gives the text back exactly."""
+    limit = limit or CONFIG["chunkChars"]
+    if len(text) <= limit:
+        return [text]
+    pieces = []
+    for sent in _SENT.split(text):
+        while len(sent) > limit:
+            cut = max(sent.rfind(", ", 0, limit), sent.rfind("; ", 0, limit), sent.rfind(": ", 0, limit))
+            cut = cut + 1 if cut >= limit // 3 else sent.rfind(" ", 0, limit)
+            if cut <= 0:
+                cut = limit
+            pieces.append(sent[:cut].strip())
+            sent = sent[cut:].strip()
+        if sent:
+            pieces.append(sent)
+    out, cur = [], ""
+    for x in pieces:
+        if cur and len(cur) + 1 + len(x) > limit:
+            out.append(cur)
+            cur = x
+        else:
+            cur = (cur + " " + x) if cur else x
+    if cur:
+        out.append(cur)
+    return out
+
+
+_res_locks = {}
+_res_guard = threading.Lock()
+
+
+def _ulock(uid):
+    with _res_guard:
+        return _res_locks.setdefault(uid, threading.Lock())
+
+
+def _safe_fix(text, fixed):
+    """Accepts the AI's spelling correction only word by word and only when it is an obvious typo: same word count, same punctuation, a near-identical
+    word (so names, brands, slang, emotional stretching and unusual grammar are never touched). Returns the corrected text or "" when nothing changes."""
+    if not isinstance(fixed, str) or not fixed.strip():
+        return ""
+    a, b = text.split(" "), " ".join(fixed.split()).split(" ")
+    if len(a) != len(b):
+        return ""
+    out, changed = [], False
+    for i, (x, y) in enumerate(zip(a, b)):
+        ok = False
+        if x != y:
+            kx, ky = re.sub(r"[^\w']", "", x).lower(), re.sub(r"[^\w']", "", y).lower()
+            ok = (kx != ky and len(kx) >= 4 and re.sub(r"[\w']", "", x) == re.sub(r"[\w']", "", y) and not any(c.isdigit() for c in x + y)
+                  and not (i > 0 and x[:1].isupper()) and SequenceMatcher(None, kx, ky).ratio() >= 0.75)
+        out.append(y if ok else x)
+        changed = changed or ok
+    return " ".join(out) if changed else ""
+
+
+def _safe_unfinished(text, sug):
+    """A suggestion is accepted only when the text really stops without an ending and the suggestion is the SAME text, just finished (a word or a few words)."""
+    if not isinstance(sug, str):
+        return ""
+    sug, t = " ".join(sug.split()), text.strip()
+    if not sug or not t or t[-1] in ".!?\u2026\"')" or len(sug) <= len(t) or len(sug) > len(t) + 30:
+        return ""
+    base = t.rsplit(" ", 1)[0] if " " in t else ""
+    return sug if sug.lower().startswith(base.lower()) and sug.lower() != t.lower() else ""
 
 
 _rate = {}
@@ -584,8 +693,14 @@ Return ONLY valid JSON:
  "pitch_movement": "where the pitch lifts and where it lands, in a few words",
  "groups": [ {{"words": "the exact words of one intonation group", "nuclear": "its nuclear (most important) word", "tone": "fall" | "rise" | "fall-rise" | "level"}} ],
  "ending": "falling" | "rising" | "level",
- "text": the instruction written as described above
-}}"""
+ "text": the instruction written as described above,
+ "fixed": the customer's sentence with ONLY obvious, high-confidence spelling mistakes corrected (same words, same order, same punctuation), or the sentence unchanged,
+ "unfinished": "" or the completed sentence
+}}
+
+CHECKING THE CUSTOMER'S TEXT (this is NOT part of the delivery; never let it change the delivery above)
+- "fixed": correct only clear typing mistakes ("soluton" = "solution", "experiance" = "experience", "importnat" = "important"). Leave slang, names, brands, emotional language, deliberate repetition or stretching ("sooo"), contractions and informal or unusual grammar exactly as written. Do not rephrase, improve, shorten or add anything. Nothing to fix = repeat the sentence unchanged.
+- "unfinished": normally "". Only when the text clearly stops in the middle of a word or a sentence ("We've spent enough ti"), give the same text finished with the smallest natural completion ("We've spent enough time"). Never invent facts, names or numbers, and never rewrite a complete sentence."""
 
 
 def _dynamic_prompt(text, ctx, vc):
@@ -824,6 +939,9 @@ def _finish(d, ctx, vc, text=""):
         d["groups"] = []
     d["performance"] = _perf(words, d)
     d["pitch_movement"] = str(d.get("pitch_movement") or "")[:120]
+    if text:
+        d["fixed"] = _safe_fix(text, d.get("fixed"))
+        d["unfinished"] = _safe_unfinished(text, d.get("unfinished"))
     d.pop("text", None)
     d.pop("tag", None)
     return d
@@ -852,7 +970,7 @@ def _plan_core(text, ctx):
     if not key:
         return _finish(_fallback(ctx, vc), ctx, vc, text), 0
     try:
-        body = {"model": CONFIG["interpreter"], "temperature": 0.3, "max_tokens": 420, "response_format": {"type": "json_object"},
+        body = {"model": CONFIG["interpreter"], "temperature": 0.3, "max_tokens": min(1400, 420 + len(text) // 2), "response_format": {"type": "json_object"},
                 "messages": [{"role": "system", "content": _static_prompt()}, {"role": "user", "content": _dynamic_prompt(text, ctx, vc)}]}
         r = _client().post("https://api.openai.com/v1/chat/completions", headers={"Authorization": f"Bearer {key}"}, json=body, timeout=25)
         if r.status_code >= 300:
@@ -961,24 +1079,32 @@ class _VoiceMissing(RuntimeError):
     pass
 
 
-def _audio_path(shaped, voice, model, settings):
-    return os.path.join(CACHE_DIR, "a_" + _hash(json.dumps([shaped, voice, model, settings], sort_keys=True)) + ".mp3")
+def _audio_path(shaped, voice, model, settings, prev="", nxt=""):
+    key = [shaped, voice, model, settings] + ([prev, nxt] if (prev or nxt) else [])
+    return os.path.join(CACHE_DIR, "a_" + _hash(json.dumps(key, sort_keys=True)) + ".mp3")
 
 
-def _tts(shaped, voice, model, settings):
+def _tts(shaped, voice, model, settings, prev="", nxt=""):
     """One ElevenLabs request for the whole utterance (cached on disk). Returns (mp3, cached, credits)."""
     key = os.getenv("ELEVENLABS_API_KEY")
     if not key:
         raise RuntimeError("ELEVENLABS_API_KEY missing")
-    path = _audio_path(shaped, voice, model, settings)
+    path = _audio_path(shaped, voice, model, settings, prev, nxt)
     if os.path.exists(path):
         with open(path, "rb") as f:
             return f.read(), True, 0.0
     print(f"[voice-model] ElevenLabs request: model={model} voice={voice} settings={json.dumps(settings)} text={json.dumps(shaped, ensure_ascii=False)}")
     for attempt in range(3):                                   # a busy moment at ElevenLabs (429 / 503) is retried quietly, then given up
+        body = {"text": shaped, "model_id": model, "voice_settings": settings}
+        if prev:
+            body["previous_text"] = prev                       # the neighbouring sections: the voice keeps the intonation and the flow across the cut
+        if nxt:
+            body["next_text"] = nxt
         r = _client().post(f"https://api.elevenlabs.io/v1/text-to-speech/{voice}", params={"output_format": "mp3_44100_128"},
-                           headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"},
-                           json={"text": shaped, "model_id": model, "voice_settings": settings}, timeout=45)
+                           headers={"xi-api-key": key, "Content-Type": "application/json", "Accept": "audio/mpeg"}, json=body, timeout=60)
+        if r.status_code == 400 and (prev or nxt) and ("previous_text" in r.text or "next_text" in r.text):
+            prev = nxt = ""                                    # this model does not take neighbouring text: send the section alone
+            continue
         if r.status_code in (429, 503) and attempt < 2:
             print(f"[voice-model] ElevenLabs busy ({r.status_code}), retrying")
             time.sleep(1.5 * (attempt + 1))
@@ -1006,7 +1132,7 @@ def _model():
     return os.getenv("ELEVENLABS_MODEL", "eleven_v4")
 
 
-def _synthesize(text, interp, model=None):
+def _synthesize(text, interp, model=None, prev="", nxt=""):
     """Speaks the plan with the chosen (approved) voice. Only if that voice id is rejected by ElevenLabs does it try ANOTHER APPROVED voice
     of the same gender; it never uses a voice that is not approved."""
     model = model or _model()
@@ -1017,12 +1143,84 @@ def _synthesize(text, interp, model=None):
     last = ""
     for vk in order:
         try:
-            audio, cached, credits = _tts(shaped, _voice_id(vk), model, settings)
+            audio, cached, credits = _tts(shaped, _voice_id(vk), model, settings, prev, nxt)
             return audio, cached, credits, model
         except _VoiceMissing as e:
             last = f"voice {vk}: {e}"
             print(f"[voice-model] {last}")
     raise RuntimeError(last or "no approved voice available")
+
+
+def _plan_all(chunks, ctx):
+    """Analyses every section. The first section decides the context (when it is "auto") and the others follow it, so a speech keeps ONE tone throughout."""
+    d0, tok = _plan_core(chunks[0], ctx)
+    c = ctx if ctx in CONTEXTS else (d0.get("context") if d0.get("context") in CONTEXTS else "general")
+    if len(chunks) == 1:
+        return [d0], c, tok
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        rest = list(ex.map(lambda x: _plan_core(x, c), chunks[1:]))
+    return [d0] + [r[0] for r in rest], c, tok + sum(r[1] for r in rest)
+
+
+def _plan_text(text, ctx, keep=False, no_suggest=False):
+    """Checks the text BEFORE any audio or any charge, inside the same AI analysis that plans the delivery (so there is no extra call when nothing is wrong):
+    obvious typos are corrected (keep=True switches that off), and a text that stops in the middle of a word or sentence returns a suggestion
+    (no_suggest=True skips it). Returns {text, chunks, plans, ctx, corrected, suggestion, tokens}."""
+    chunks = _split(text)
+    plans, c, tok = _plan_all(chunks, ctx)
+    corrected = None
+    if not keep:
+        fixes = {i: pl.get("fixed") for i, pl in enumerate(plans) if pl.get("fixed")}
+        if fixes:
+            chunks = [fixes.get(i, ch) for i, ch in enumerate(chunks)]
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                redo = list(ex.map(lambda i: _plan_core(chunks[i], ctx if len(chunks) == 1 else c), fixes.keys()))
+            for i, r in zip(fixes.keys(), redo):
+                plans[i] = r[0]
+                tok += r[1]
+            new = " ".join(chunks)
+            corrected = {"from": text, "to": new}
+            text = new
+    sug = "" if no_suggest else (plans[-1].get("unfinished") or "")
+    if sug and len(chunks) > 1:
+        sug = " ".join(chunks[:-1] + [sug]) if sug.lower().startswith(chunks[-1].rsplit(" ", 1)[0].lower()) else ""
+    return {"text": text, "chunks": chunks, "plans": plans, "ctx": c, "corrected": corrected, "suggestion": sug, "tokens": tok}
+
+
+def _validation(pre, original):
+    return JSONResponse({"validate": {"suggestion": pre["suggestion"], "original": original}})
+
+
+def _produce_long(pre, vc, check):
+    """A long text: each section is voiced with the SAME voice and context, and with the text before and after it sent along, so the intonation and the
+    flow continue over the cut. The mp3 sections are joined in order."""
+    t0 = time.time()
+    chunks, plans, text = pre["chunks"], pre["plans"], pre["text"]
+    if check and not _moderated_ok(text):
+        _err(400, "not_allowed")
+    voice = _choose_voice(plans[0].get("voice"), vc, pre["ctx"])
+    stitch = os.getenv("VM_STITCH", "1") != "0"
+
+    def one(i):
+        it = dict(plans[i])
+        it["voice"] = voice
+        prev = chunks[i - 1][-300:] if (stitch and i > 0) else ""
+        nxt = chunks[i + 1][:300] if (stitch and i + 1 < len(chunks)) else ""
+        return _synthesize(chunks[i], it, prev=prev, nxt=nxt)
+
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        outs = list(ex.map(one, range(len(chunks))))
+    audio = b"".join(o[0] for o in outs)
+    credits = sum(o[2] for o in outs)
+    model = outs[0][3]
+    d = plans[0]
+    tokens = pre["tokens"]
+    total = round((time.time() - t0) * 1000)
+    print(f"[voice-model] long text: {len(chunks)} sections, {len(text)} chars, {total}ms")
+    return audio, {"voice": voice, "model": model, "cached": all(o[1] for o in outs), "credits": credits, "tokens": tokens,
+                   "cost": round(credits * CONFIG["usdPerCredit"] + tokens * 0.0000004, 6), "emotion": d.get("emotion"), "intention": d.get("intention"),
+                   "context": CONTEXTS[pre["ctx"]]["label"], "contextKey": pre["ctx"], "plan": d, "timing": {"totalMs": total, "sections": len(chunks)},
+                   "findings": _findings(d, chunks[0].split(" "), d.get("kb_n", 0))}
 
 
 def _prepare(text, ctx, vc, check):
@@ -1236,6 +1434,118 @@ def _payload(audio, info, **extra):
     return dict({"audio": base64.b64encode(audio).decode(), "mime": "audio/mpeg", "emotion": info.get("emotion"), "context": info.get("context"), "contextKey": info.get("contextKey"), "timing": info.get("timing"), "findings": info.get("findings")}, **extra)
 
 
+def _free_check(full, ctx, b, ip):
+    """Spelling / unfinished-sentence check for the free preview (only when the whole text fits in the preview, so a cut is never mistaken for an unfinished sentence)."""
+    if len(full) > CONFIG["freeChars"] or not _rate_ok("prep:" + ip, 60, 600):
+        return None
+    try:
+        return _plan_text(full, ctx, bool(b.keep), bool(b.noSuggest))
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[voice-model] check skipped: {e}")
+        return None
+
+
+# ═══════════════════════════════════════ MY RECORDINGS (private, per account) ═══════════════════════════════════════
+REC_DIR = os.getenv("VM_REC_DIR", "vm_rec")
+BYTES_PER_SEC = 16000                    # mp3 128 kbps
+
+
+def _rec_path(uid, rid):
+    return os.path.join(REC_DIR, str(int(uid)), f"{int(rid)}.mp3")
+
+
+def _rec_save_pref(db, uid):
+    r = db.query(VmRecPref).filter(VmRecPref.user_id == uid).first()
+    return True if r is None else bool(r.save)
+
+
+def _rec_write(uid, rid, data=None, src=None):
+    dst = _rec_path(uid, rid)
+    try:
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if data is not None:
+            with open(dst + ".tmp", "wb") as f:
+                f.write(data)
+        elif src and os.path.exists(src):
+            shutil.copyfile(src, dst + ".tmp")
+        else:
+            return False
+        os.replace(dst + ".tmp", dst)
+        return True
+    except Exception as e:
+        print(f"[voice-model] recording file: {e}")
+        return False
+
+
+def _rec_drop(db, rows):
+    for r in rows:
+        try:
+            os.remove(_rec_path(r.user_id, r.id))
+        except OSError:
+            pass
+        db.delete(r)
+
+
+def _rec_trim(db, uid):
+    old = db.query(VmRec).filter(VmRec.user_id == uid, VmRec.favorite == False).order_by(VmRec.created_at.desc(), VmRec.id.desc()).offset(CONFIG["recKeep"]).all()  # noqa: E712
+    if old:
+        _rec_drop(db, old)
+        db.commit()
+
+
+def _rec_add(db, user, gen_id, h, original, spoken, info, audio=None, src=None):
+    """Saves a finished generation to My Recordings (unless the user switched saving off). Returns the recording id or None."""
+    try:
+        if not _rec_save_pref(db, user.id):
+            return None
+        gender = VOICES.get(info.get("voice"), {}).get("gender", "female")
+        if db.query(VmRec.id).filter(VmRec.user_id == user.id, VmRec.text_hash == h, VmRec.voice == gender).first():
+            return None                                                   # the same text in the same context and voice is already saved
+        rec = VmRec(user_id=user.id, gen_id=gen_id, text_hash=h, original=original, spoken=spoken, ctx_key=info.get("contextKey"), ctx_label=info.get("context"),
+                    voice=gender, duration=(len(audio) / BYTES_PER_SEC if audio else None), favorite=False, src=src)
+        db.add(rec)
+        db.commit()
+        if audio is not None:
+            _rec_write(user.id, rec.id, data=audio)
+        elif src and os.path.exists(src):
+            _rec_write(user.id, rec.id, src=src)
+            rec.duration = os.path.getsize(src) / BYTES_PER_SEC
+            db.commit()
+        _rec_trim(db, user.id)
+        return rec.id
+    except Exception as e:
+        db.rollback()
+        print(f"[voice-model] recording not saved: {e}")
+        return None
+
+
+def _rec_after(db, user, gen_id, h, original, spoken, info, req, audio):
+    """Saves the recording of a just finished generation. For a streamed one the file is copied when the stream ends (the id travels in the signed stream link)."""
+    if req:
+        src = _audio_path(req["text"], req["voice"], req["model"], req["settings"])
+        rid = _rec_add(db, user, gen_id, h, original, spoken, info, src=src)
+        if rid:
+            req = dict(req, rec=rid)
+        return rid, req
+    return _rec_add(db, user, gen_id, h, original, spoken, info, audio=audio), req
+
+
+def _rec_materialize(rid, src):
+    """Called when a stream has finished and the cache file exists: copies it to the private folder and stores the real length."""
+    db = SessionLocal()
+    try:
+        r = db.query(VmRec).filter(VmRec.id == rid).first()
+        if r and _rec_write(r.user_id, r.id, src=src):
+            r.duration = os.path.getsize(src) / BYTES_PER_SEC
+            db.commit()
+    except Exception as e:
+        print(f"[voice-model] recording copy: {e}")
+    finally:
+        db.close()
+
+
 # ═══════════════════════════════════════ FREE: 1 anonymous demo + 1 more after sign-up ═══════════════════════════════════════
 class FreeIn(BaseModel):
     sentence: str
@@ -1244,6 +1554,8 @@ class FreeIn(BaseModel):
     stream: Optional[bool] = False
     anon: Optional[str] = ""              # the browser's anonymous id: its demo sentence counts as the first free sentence
     fromCtx: Optional[str] = ""           # set when the user corrects the context of a sentence just heard: the correction is free
+    keep: Optional[bool] = False          # True = do not auto-correct spelling (the user pressed Undo)
+    noSuggest: Optional[bool] = False     # True = do not offer a completion of an unfinished sentence again (the user already chose)
 
 
 def _anon(a):
@@ -1273,9 +1585,12 @@ def _site_cap(db):
         _err(503, "busy")
 
 
-def _run(b, text, ctx, vc, check):
+def _run(b, text, ctx, vc, check, pre=None):
     """Analysis (+ streaming plan or the whole audio). Returns (stream request or None, audio or None, info)."""
     try:
+        if pre and len(pre["chunks"]) > 1:            # a long text: all sections are voiced and joined (one answer; the page plays it when ready)
+            audio, info = _produce_long(pre, vc, check)
+            return None, audio, info
         if b.stream:
             return _plan_stream(text, ctx, vc, check=check)
         audio, info = _produce(text, ctx, vc, check=check)
@@ -1299,6 +1614,8 @@ class DemoIn(BaseModel):
     stream: Optional[bool] = False
     anon: str = ""
     fromCtx: Optional[str] = ""
+    keep: Optional[bool] = False
+    noSuggest: Optional[bool] = False
 
 
 @router.post("/demo")
@@ -1308,9 +1625,15 @@ def demo(b: DemoIn, request: Request, db: Session = Depends(get_db)):
     anon = _anon(b.anon)
     if not anon:
         _err(400, "bad_request")
-    text = _preview(_clean(b.sentence))
+    full = _clean(b.sentence)
+    text = _preview(full)
     ctx, vc = _opts(b.context, b.voice)
     ip = _ip(request)
+    pre = _free_check(full, ctx, b, ip)
+    if pre:
+        if pre["suggestion"]:
+            return _validation(pre, full)
+        text = pre["text"]
     h = _hash(f"{text}|{ctx}")
     used = _demo_used(db, anon)
     prev = _opts(b.fromCtx, vc)[0]
@@ -1330,16 +1653,23 @@ def demo(b: DemoIn, request: Request, db: Session = Depends(get_db)):
     db.add(row)
     db.commit()
     left = max(0, CONFIG["demoSentences"] - len(used | {h}))
+    fx = {"corrected": pre["corrected"]} if pre and pre["corrected"] else {}
     if req:
-        return _stream_payload(req, row.id, info, left=left, demo=True)
-    return _payload(audio, info, left=left, demo=True)
+        return _stream_payload(req, row.id, info, left=left, demo=True, **fx)
+    return _payload(audio, info, left=left, demo=True, **fx)
 
 
 @router.post("/free")
 def free(b: FreeIn, request: Request, user=Depends(get_current_user), db: Session = Depends(get_db)):
-    text = _preview(_clean(b.sentence))
+    full = _clean(b.sentence)
+    text = _preview(full)
     ctx, vc = _opts(b.context, b.voice)
     ip = _ip(request)
+    pre = _free_check(full, ctx, b, ip)
+    if pre:
+        if pre["suggestion"]:
+            return _validation(pre, full)
+        text = pre["text"]
     h = _hash(f"{text}|{ctx}")
     used = _free_used(db, user, b.anon)
     prev = _opts(b.fromCtx, vc)[0]
@@ -1368,9 +1698,11 @@ def free(b: FreeIn, request: Request, user=Depends(get_current_user), db: Sessio
         _mail("welcome", user.id, sentence=text)                     # first recording: welcome email
     if left == 0 and h not in used:
         _mail("free_used", user.id)                                   # both free sentences used: plans email
+    fx = {"corrected": pre["corrected"]} if pre and pre["corrected"] else {}
+    rec_id, req = _rec_after(db, user, row.id, h, full, text, info, req, audio)
     if req:
-        return _stream_payload(req, row.id, info, left=left)
-    return _payload(audio, info, left=left)
+        return _stream_payload(req, row.id, info, left=left, recId=rec_id, **fx)
+    return _payload(audio, info, left=left, recId=rec_id, **fx)
 
 
 class PrepIn(BaseModel):
@@ -1579,6 +1911,8 @@ def _me(db, user, anon=None, auto=False):
         "renewsAt": int(_aware(row.period_end).timestamp() * 1000) if row and row.period_end else None,
         "cancelAtPeriodEnd": bool(row.cancel_at_period_end) if row else False,
         "usedToday": _used_today(db, user), "dailyLimit": CONFIG["dailyChars"], "resetsAt": int(tomorrow.timestamp() * 1000),
+        "remainingChars": _left(db, user)[0], "remainingSeconds": _left(db, user)[1], "dailySeconds": _secs(CONFIG["dailyChars"]), "topupSeconds": _secs(_topup_balance(db, user)),
+        "saveHistory": _rec_save_pref(db, user.id),
         "maxChars": CONFIG["maxChars"], "freeLeft": _free_left(db, user, anon), "voicePref": _voice_pref(db, user),
         "topupLeft": _topup_balance(db, user), "charsPerMinute": CONFIG["charsPerMinute"], "freeChars": CONFIG["freeChars"],
         "packs": [{"minutes": p["minutes"], "chars": p["chars"], "price": p["price"]} for p in _packs()],
@@ -1832,43 +2166,100 @@ class GenIn(BaseModel):
     voice: Optional[str] = "auto"
     stream: Optional[bool] = False
     fromCtx: Optional[str] = ""
+    keep: Optional[bool] = False
+    noSuggest: Optional[bool] = False
+
+
+def _release(db, grow):
+    """A generation that failed gives its reservation back (nothing is deducted)."""
+    try:
+        db.rollback()
+        db.query(VmTopupUse).filter(VmTopupUse.gen_id == grow.id).delete()
+        db.query(VmGen).filter(VmGen.id == grow.id).delete()
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        print(f"[voice-model] release: {e}")
+
+
+def _overdrawn(db, user):
+    """True if the member's rows add up to more than the daily allowance plus the bought time (two parallel requests that both passed the check)."""
+    if _used_today(db, user) > CONFIG["dailyChars"]:
+        return True
+    bought = db.query(func.coalesce(func.sum(VmTopup.chars), 0)).filter(VmTopup.user_id == user.id).scalar() or 0
+    spent = db.query(func.coalesce(func.sum(VmTopupUse.chars), 0)).filter(VmTopupUse.user_id == user.id).scalar() or 0
+    return int(spent) > int(bought)
+
+
+def _left(db, user):
+    chars = max(0, CONFIG["dailyChars"] - _used_today(db, user)) + _topup_balance(db, user)
+    return chars, _secs(chars)
 
 
 @router.post("/generate")
 def generate(b: GenIn, request: Request, user=Depends(get_current_user), db: Session = Depends(get_db)):
-    text = _clean(b.sentence, CONFIG["maxChars"])
+    original = _clean(b.sentence, CONFIG["maxChars"])
     ctx, vc = _opts(b.context, b.voice)
     row = _refresh(db, db.query(VmSub).filter(VmSub.user_id == user.id).first())
     if not _active(row):
         _err(402, "no_subscription")
-    h = _hash(f"{text}|{ctx}")          # a different context is new audio, so it counts again; switching the voice for the same sentence is free
+    # 1) check the text first: no audio and no charge until the user has chosen (spelling is corrected, an unfinished sentence returns a suggestion)
+    try:
+        pre = _plan_text(original, ctx, bool(b.keep), bool(b.noSuggest))
+    except HTTPException:
+        raise
+    except Exception as e:
+        print(f"[voice-model] check failed: {e}")
+        _err(502, "unavailable")
+    if pre["suggestion"]:
+        return _validation(pre, original)
+    text = pre["text"]
+    h = _hash(f"{text}|{ctx}|{vc}")          # a different context OR voice is new audio, so it counts again
     today = _today()
     seen = lambda hh: db.query(VmGen).filter(VmGen.kind == "member", VmGen.user_id == user.id, VmGen.text_hash == hh, VmGen.created_at >= today).first()
-    repeat = seen(h) or db.query(VmGen).filter(VmGen.kind == "free", VmGen.user_id == user.id, VmGen.text_hash == h).first()   # a sentence heard before subscribing is a free replay
+    repeat = seen(h) or db.query(VmGen).filter(VmGen.kind == "free", VmGen.user_id == user.id, VmGen.text_hash == _hash(f"{text}|{ctx}")).first()   # a sentence heard before subscribing is a free replay
     prev = _opts(b.fromCtx, vc)[0]
     if not repeat and b.fromCtx and prev != ctx:
-        repeat = seen(_hash(f"{text}|{prev}"))          # correcting the context of a sentence just heard is free
+        repeat = seen(_hash(f"{text}|{prev}|{vc}"))          # correcting the context of a sentence just heard is free
     if not repeat:                                   # replays are free and never meet the rate limit
         _rate_guard((f"user:{user.id}", CONFIG["rateLimit"]["count"]))
-    used = _used_today(db, user)
-    daily_left = max(0, CONFIG["dailyChars"] - used)
-    bal = _topup_balance(db, user)
-    if not repeat and len(text) > daily_left + bal:
-        _err(403, "daily_limit")
-    counted = 0 if repeat else min(len(text), daily_left)       # the daily allowance is spent first,
-    from_topup = 0 if repeat else len(text) - counted           # then bought characters
-    req, audio, info = _run(b, text, ctx, vc, check=not repeat)
-    grow = _gen_row(info, kind="member", user_id=user.id, ip=_ip(request), text_hash=h, chars=len(text), counted_chars=counted)
-    db.add(grow)
+    # 2) reserve the time BEFORE any audio is made: one member can never spend the same seconds twice (two tabs, fast clicks, retries)
+    with _ulock(user.id):
+        used = _used_today(db, user)
+        daily_left = max(0, CONFIG["dailyChars"] - used)
+        bal = _topup_balance(db, user)
+        if not repeat and len(text) > daily_left + bal:
+            _err(403, "daily_limit")
+        counted = 0 if repeat else min(len(text), daily_left)       # the daily allowance is spent first,
+        from_topup = 0 if repeat else len(text) - counted           # then bought time
+        grow = VmGen(kind="member", user_id=user.id, ip=_ip(request), text_hash=h, chars=len(text), counted_chars=counted, voice=vc, model=_model(),
+                     cached=False, credits=0, llm_tokens=0, cost_usd=0)
+        db.add(grow)
+        db.commit()
+        if from_topup:
+            db.add(VmTopupUse(gen_id=grow.id, user_id=user.id, chars=from_topup))
+            db.commit()
+        if not repeat and _overdrawn(db, user):                       # another server process reserved at the same moment
+            _release(db, grow)
+            _err(403, "daily_limit")
+    # 3) make the audio; if it fails the reservation is returned
+    try:
+        req, audio, info = _run(b, text, ctx, vc, check=not repeat, pre=pre)
+    except BaseException:
+        _release(db, grow)
+        raise
+    grow.voice, grow.model, grow.cached, grow.credits, grow.llm_tokens, grow.cost_usd = info["voice"], info["model"], info["cached"], info["credits"], info["tokens"], info["cost"]
     db.commit()
     if _first_gen(db, user):
         _mail("welcome", user.id, sentence=text)
-    if from_topup:
-        db.add(VmTopupUse(gen_id=grow.id, user_id=user.id, chars=from_topup))
-        db.commit()
     _remember_voice(db, user, vc)
     _note_interest(db, user.id, info.get("contextKey"))
-    extra = {"usedToday": used + counted, "dailyLimit": CONFIG["dailyChars"], "topupLeft": bal - from_topup}
+    rec_id, req = _rec_after(db, user, grow.id, h, original, text, info, req, audio)
+    chars_left, secs_left = _left(db, user)
+    extra = {"usedToday": _used_today(db, user), "dailyLimit": CONFIG["dailyChars"], "topupLeft": _topup_balance(db, user),
+             "remainingChars": chars_left, "remainingSeconds": secs_left, "chargedSeconds": _secs(len(text)) if not repeat else 0, "recId": rec_id}
+    if pre["corrected"]:
+        extra["corrected"] = pre["corrected"]
     if req:
         return _stream_payload(req, grow.id, info, **extra)
     return _payload(audio, info, **extra)
@@ -1886,6 +2277,8 @@ def stream(t: str = "", db: Session = Depends(get_db)):
     path = _audio_path(shaped, vid, model, settings)
     heads = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
     if os.path.exists(path):
+        if req.get("rec"):
+            _rec_materialize(req["rec"], path)
         with open(path, "rb") as f:
             return Response(content=f.read(), media_type="audio/mpeg", headers=heads)
     key = os.getenv("ELEVENLABS_API_KEY")
@@ -1894,6 +2287,7 @@ def stream(t: str = "", db: Session = Depends(get_db)):
         try:
             if req.get("g"):
                 db.query(VmTopupUse).filter(VmTopupUse.gen_id == req["g"]).delete()
+                _rec_drop(db, db.query(VmRec).filter(VmRec.gen_id == req["g"]).all())
                 db.query(VmGen).filter(VmGen.id == req["g"]).delete()
                 db.commit()
         except Exception:
@@ -1946,9 +2340,121 @@ def stream(t: str = "", db: Session = Depends(get_db)):
                     os.replace(path + ".tmp", path)
                 except Exception as e:
                     print(f"[voice-model] cache write: {e}")
+                if req.get("rec"):
+                    _rec_materialize(req["rec"], path)
                 print(f"[voice-model] timing stream complete={round((time.time() - t0) * 1000)}ms")
 
     return StreamingResponse(gen(), media_type="audio/mpeg", headers=heads)
+
+
+# ═══════════════════════════════════════════ MY RECORDINGS: endpoints ═══════════════════════════════════════════
+def _rec_item(r):
+    secs = r.duration if r.duration else len(r.spoken or "") * 60.0 / max(1, CONFIG["charsPerMinute"])
+    return {"id": r.id, "title": r.title or "", "text": (r.spoken or "")[:400], "original": (r.original or "")[:400] if (r.original or "") != (r.spoken or "") else "",
+            "ctx": r.ctx_label or "", "ctxKey": r.ctx_key or "", "voice": r.voice or "", "seconds": max(1, int(round(secs))), "favorite": bool(r.favorite),
+            "at": int(_aware(r.created_at).timestamp() * 1000) if r.created_at else 0}
+
+
+def _mine(db, user, rid):
+    r = db.query(VmRec).filter(VmRec.id == rid, VmRec.user_id == user.id).first()       # another user's id looks exactly like a missing one
+    if not r:
+        _err(404, "not_found")
+    return r
+
+
+@router.get("/recordings")
+def rec_list(q: str = "", ctx: str = "", fav: int = 0, frm: str = "", to: str = "", limit: int = 300, user=Depends(get_current_user), db: Session = Depends(get_db)):
+    qq = db.query(VmRec).filter(VmRec.user_id == user.id)
+    if q.strip():
+        like = f"%{q.strip()[:80]}%"
+        qq = qq.filter((VmRec.title.ilike(like)) | (VmRec.spoken.ilike(like)) | (VmRec.original.ilike(like)))
+    if ctx in CONTEXTS:
+        qq = qq.filter(VmRec.ctx_key == ctx)
+    if fav:
+        qq = qq.filter(VmRec.favorite == True)  # noqa: E712
+    try:
+        if frm:
+            qq = qq.filter(VmRec.created_at >= datetime.strptime(frm, "%Y-%m-%d").replace(tzinfo=timezone.utc))
+        if to:
+            qq = qq.filter(VmRec.created_at < datetime.strptime(to, "%Y-%m-%d").replace(tzinfo=timezone.utc) + timedelta(days=1))
+    except ValueError:
+        pass
+    rows = qq.order_by(VmRec.created_at.desc(), VmRec.id.desc()).limit(max(1, min(limit, 500))).all()
+    return {"items": [_rec_item(r) for r in rows], "save": _rec_save_pref(db, user.id), "keep": CONFIG["recKeep"]}
+
+
+class RecSettingsIn(BaseModel):
+    save: bool
+
+
+@router.post("/recordings/settings")
+def rec_settings(b: RecSettingsIn, user=Depends(get_current_user), db: Session = Depends(get_db)):
+    r = db.query(VmRecPref).filter(VmRecPref.user_id == user.id).first()
+    if r:
+        r.save = bool(b.save)
+    else:
+        db.add(VmRecPref(user_id=user.id, save=bool(b.save)))
+    db.commit()
+    return {"save": bool(b.save)}
+
+
+class RecClearIn(BaseModel):
+    keepFavorites: Optional[bool] = True
+
+
+@router.post("/recordings/clear")
+def rec_clear(b: RecClearIn, user=Depends(get_current_user), db: Session = Depends(get_db)):
+    qq = db.query(VmRec).filter(VmRec.user_id == user.id)
+    if b.keepFavorites:
+        qq = qq.filter(VmRec.favorite == False)  # noqa: E712
+    rows = qq.all()
+    _rec_drop(db, rows)
+    db.commit()
+    return {"deleted": len(rows)}
+
+
+@router.get("/recordings/{rid}")
+def rec_get(rid: int, user=Depends(get_current_user), db: Session = Depends(get_db)):
+    r = _mine(db, user, rid)
+    d = _rec_item(r)
+    d.update(text=r.spoken or "", original=r.original or "")
+    return d
+
+
+@router.get("/recordings/{rid}/audio")
+def rec_audio(rid: int, user=Depends(get_current_user), db: Session = Depends(get_db)):
+    """The recording's audio. Needs the owner's login; playing it again never touches ElevenLabs and never uses time."""
+    r = _mine(db, user, rid)
+    path = _rec_path(r.user_id, r.id)
+    if not os.path.exists(path) and r.src:
+        _rec_write(r.user_id, r.id, src=r.src)
+    if not os.path.exists(path):
+        _err(404, "not_found")
+    return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "private, no-store"})
+
+
+class RecPatchIn(BaseModel):
+    title: Optional[str] = None
+    favorite: Optional[bool] = None
+
+
+@router.patch("/recordings/{rid}")
+def rec_patch(rid: int, b: RecPatchIn, user=Depends(get_current_user), db: Session = Depends(get_db)):
+    r = _mine(db, user, rid)
+    if b.title is not None:
+        r.title = " ".join(b.title.split())[:120]
+    if b.favorite is not None:
+        r.favorite = bool(b.favorite)
+    db.commit()
+    return _rec_item(r)
+
+
+@router.delete("/recordings/{rid}")
+def rec_delete(rid: int, user=Depends(get_current_user), db: Session = Depends(get_db)):
+    r = _mine(db, user, rid)
+    _rec_drop(db, [r])
+    db.commit()
+    return {"ok": True}
 
 
 # ═══════════════════════════════════════════ COST REPORT (you only) ═══════════════════════════════════════════
