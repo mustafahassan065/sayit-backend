@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
 
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 import models
@@ -145,7 +145,8 @@ def _promo_recent(db: Session, user_id: int) -> bool:
     try:
         since = datetime.now(timezone.utc) - timedelta(hours=24)
         return db.query(func.count(models.EmailLog.id)).filter(models.EmailLog.user_id == user_id, models.EmailLog.status == "sent",
-                                                               models.EmailLog.email_type.in_(["sait_free_used"]), models.EmailLog.sent_at >= since).scalar() > 0
+                                                               or_(models.EmailLog.email_type == "sait_free_used", models.EmailLog.email_type.like("sait_seq_%"),
+                                                                      models.EmailLog.email_type.like("sait_idle_%")), models.EmailLog.sent_at >= since).scalar() > 0
     except Exception:
         return False
 
@@ -296,7 +297,7 @@ def send_sait_subscription_email(user: models.User, db: Session, key: str, plan_
       <p style="font-size:14px;color:{_MUTED};margin:2px 0 14px;">Founder &amp; CEO, SAYIT</p>
       <p style="margin:0;"><a href="{_founder_url()}" style="{small}">Talk to the Founder</a> <span style="color:{_GOLD};">&middot;</span> <a href="mailto:{support_email()}" style="{small}">Customer Support</a></p>
     </div>"""
-    return _send(user, db, etype, "Welcome to SAYIT — Your subscription is active", _shell(inner, user, footer=False))
+    return _send(user, db, etype, "Your SAYIT subscription is active", _shell(inner, user, footer=False))
 
 
 def send_sait_topup_email(user: models.User, db: Session, key: str, chars: int, price: str) -> bool:
@@ -327,7 +328,7 @@ def send_sait_free_used_email(user: models.User, db: Session) -> bool:
       <p style="font-size:15px;color:{_INK};line-height:1.9;margin:0;">
         <b>Weekly</b> &nbsp;{_h.escape(_env('VM_PRICE_WEEKLY', '$4.99'))} / week<br>
         <b>Monthly</b> &nbsp;{_h.escape(_env('VM_PRICE_MONTHLY', '$9.99'))} / month &nbsp;<span style="color:{_GOLD};font-size:12px;font-family:{_SANS};">BEST VALUE</span><br>
-        <span style="color:{_MUTED};font-size:14px;">1,000 characters per day &middot; unlimited replays &middot; cancel anytime</span>
+        <span style="color:{_MUTED};font-size:14px;">Weekly: 5 minutes a week &middot; Monthly: 1 minute a day &middot; unlimited replays &middot; cancel anytime</span>
       </p>
     </div>
     {_button(_link(SAIT_PATH + "#pricing"), "Choose a plan &rarr;")}"""
@@ -364,3 +365,145 @@ def send_admin_new_user(user: models.User, db: Session, method: str = "email") -
             pass
         print(f"[email] admin_new_user FAILED {SAIT_LAST_ERROR}")
         return False
+
+
+# ───────────────────────────── marketing sequence (Emails 2-6) ─────────────────────────────
+def _sig(short: bool = False) -> str:
+    role = "Founder &amp; CEO of SAYIT" if short else "Author of Voice Control<br>Founder &amp; CEO of SAYIT"
+    return (f'<p style="font-size:18px;font-weight:700;color:{_INK};margin:22px 0 0;">Sevil Velsha</p>'
+            f'<p style="font-size:14px;color:{_MUTED};margin:2px 0 0;line-height:1.6;">{role}</p>')
+
+
+def _p(t: str) -> str:
+    return f'<p style="font-size:16px;color:{_INK};line-height:1.7;margin:0 0 16px;">{t}</p>'
+
+
+# (step, subject, paragraphs, bullets, button label, button URL key, sells the Academy?)
+SEQUENCE = {
+    2: ("What if you could speak like this naturally?",
+        ["You&rsquo;ve heard how your words can sound with the right intonation, rhythm and emphasis.",
+         "But what if you could produce that same effect with your own voice, without relying on technology?",
+         "That&rsquo;s why I created Voice Control Academy.",
+         "Start with one free lesson and discover how a small change in your delivery can transform the way people perceive you."],
+        [], "Take Your First Lesson Free", "academy", True),
+    3: ("Why do some voices command instant respect?",
+        ["Two people can say exactly the same words. One commands attention. The other sounds uncertain.",
+         "What makes the difference?",
+         "For eight years, I researched the science of English intonation, studying how pitch, rhythm, pauses and emphasis influence communication.",
+         "That research became the foundation of my book, Voice Control, and Voice Control Academy.",
+         "Now you can learn how to apply these principles to your own voice."],
+        [], "Explore the Free Lesson", "academy", True),
+    4: ("Your voice could be your greatest professional advantage",
+        ["Imagine walking into a job interview, leading a meeting or delivering a presentation knowing exactly how to use your voice.",
+         "Voice Control Academy is designed to help you develop that ability through structured, practical training.",
+         "<b>Your US$69 enrollment includes</b>"],
+        ["Complete Voice Control Academy training.", "Practical exercises with an AI voice coach.", "Scientific explanations from eight years of research.",
+         "My digital book Voice Control, valued at $39, included at no additional cost.", "Direct access to me through WhatsApp."],
+        "Join Voice Control Academy — US$69", "academy", True),
+    5: ("Can you hear the difference in your own voice?",
+        ["Let&rsquo;s try a simple experiment.", "Record yourself saying:", "<i>&ldquo;I have the experience you&rsquo;re looking for.&rdquo;</i>",
+         "Now enter the same sentence into SAYIT. Listen carefully. Then record yourself again.", "Compare the two recordings.",
+         "Did your voice sound more confident? Did you change your pace, emphasis or intonation?", "This is where real progress begins.",
+         "In Voice Control Academy, I guide you through this process step by step, helping you develop greater control over your own voice."],
+        [], "Start Your Free Lesson", "academy", True),
+    6: ("Why I created SAYIT",
+        ["After years of teaching and researching human speech, I wanted to make the science of communication accessible to everyone.",
+         "That ambition became SAYIT.", "But there is a deeper purpose behind this company.",
+         "An encounter with a mother seal and her baby on the Pacific coast inspired my commitment to using technological innovation to help protect natural habitats.",
+         "My mission is simple.", "Helping people find their voice. Giving a voice to those who cannot speak.", "Thank you for being part of this journey."],
+        [], "Continue Practicing with SAYIT", "sayit", False),
+}
+SEQUENCE_DELAYS = {2: timedelta(hours=24), 3: timedelta(days=3), 4: timedelta(days=5), 5: timedelta(days=7), 6: timedelta(days=10)}
+
+
+def sequence_sells_academy(n: int) -> bool:
+    return bool(SEQUENCE[n][5])
+
+
+def send_sait_sequence_email(user: models.User, db: Session, n: int) -> bool:
+    """Marketing Emails 2-6. Promotional: the caller only sends to people who agreed to tips and offers; the footer has the unsubscribe link."""
+    etype = f"sait_seq_{n}"
+    if n not in SEQUENCE or sait_already_sent(db, user.id, etype):
+        return True
+    subject, paras, bullets, label, where, _sells = SEQUENCE[n]
+    fn = _verified_first_name(user)
+    hi = f'<p style="font-size:22px;color:{_INK};line-height:1.4;margin:0 0 16px;">Hi {_h.escape(fn)},</p>' if fn else ""
+    lis = ("<ul style=\"margin:0 0 20px;padding-left:22px;\">" + "".join(f'<li style="font-size:16px;color:{_INK};line-height:1.7;margin:0 0 6px;">{_h.escape(b)}</li>' for b in bullets) + "</ul>") if bullets else ""
+    href = URL_ACADEMY if where == "academy" else _link("/")
+    inner = f"""
+    <div style="padding:30px 0 0;">{hi}{''.join(_p(t) for t in paras)}{lis}
+      <div style="margin:26px 0 8px;">{_button(href, _h.escape(label) + " &rarr;")}</div>
+      {_sig(short=(n == 6))}
+    </div>"""
+    return _send(user, db, etype, subject, _shell(inner, user, promo=True, footer=True), unsubscribe=True)
+
+
+# ───────────────────────────── triggered emails ─────────────────────────────
+def _plain_block(user, head, paras, label="", href="", promo=False, sign=True):
+    fn = _verified_first_name(user)
+    hi = f'<p style="font-size:20px;color:{_INK};margin:0 0 12px;">Hi {_h.escape(fn)},</p>' if fn else ""
+    btn = f'<div style="margin:22px 0 8px;">{_button(href, _h.escape(label) + " &rarr;")}</div>' if label else ""
+    return (f'<div style="padding:28px 0 0;">{hi}<h1 style="font-family:{_SERIF};font-size:28px;font-weight:700;color:{_INK};margin:0 0 14px;line-height:1.2;">{head}</h1>'
+            + "".join(_p(t) for t in paras) + btn + (_sig(True) if sign else "") + "</div>")
+
+
+def send_sait_low_email(user, db, key: str, left_txt: str) -> bool:
+    et = f"sait_low_{key}"[:50]
+    if sait_already_sent(db, user.id, et):
+        return True
+    inner = _plain_block(user, "You&rsquo;re running low on voice generation time.",
+                         [f"You have about <b>{_h.escape(left_txt)}</b> of voice generation left. Replaying audio you already created is always free.",
+                          "Add extra minutes whenever you need them, and keep practising without interruption."], "Get More Minutes", _link("/?packs=1"))
+    return _send(user, db, et, "You're running low on voice generation time", _shell(inner, user))
+
+
+def send_sait_empty_email(user, db, key: str) -> bool:
+    et = f"sait_empty_{key}"[:50]
+    if sait_already_sent(db, user.id, et):
+        return True
+    inner = _plain_block(user, "Ready for more practice?",
+                         ["You have used all of your voice generation time for now. Your recordings stay in My Recordings, and you can replay them as often as you like at no cost.",
+                          "Your allowance renews with your plan, or you can add extra minutes right away."], "Get More Minutes", _link("/?packs=1"))
+    return _send(user, db, et, "Ready for more practice?", _shell(inner, user))
+
+
+def send_sait_renew_email(user, db, key: str, renews_text: str, price: str) -> bool:
+    et = f"sait_renew_{key}"[:50]
+    if sait_already_sent(db, user.id, et):
+        return True
+    inner = _plain_block(user, "Your SAYIT subscription renews tomorrow.",
+                         [f"Your weekly plan renews on <b>{_h.escape(renews_text)}</b> for {_h.escape(price)}, and your 5 minutes of voice generation start fresh.",
+                          "You do not need to do anything. To change or cancel your plan, open Manage Subscription."], "Manage Subscription", _link("/?account=1"))
+    return _send(user, db, et, "Your SAYIT subscription renews tomorrow", _shell(inner, user))
+
+
+def send_sait_failed_email(user, db, key: str) -> bool:
+    et = f"sait_failed_{key}"[:50]
+    if sait_already_sent(db, user.id, et):
+        return True
+    inner = _plain_block(user, "Please update your payment details.",
+                         ["We could not process your latest SAYIT payment, so your subscription may pause.",
+                          "Updating your payment details takes less than a minute and keeps your practice going."], "Update Payment Details", _link("/?account=1"))
+    return _send(user, db, et, "Please update your payment details", _shell(inner, user))
+
+
+def send_sait_cancelled_email(user, db, key: str, until_text: str = "") -> bool:
+    et = f"sait_cancel_{key}"[:50]
+    if sait_already_sent(db, user.id, et):
+        return True
+    line = f"Your plan stays active until <b>{_h.escape(until_text)}</b>, and you will not be charged again." if until_text else "You will not be charged again."
+    inner = _plain_block(user, "Your SAYIT cancellation is confirmed.",
+                         [line, "Your recordings stay in your account and replaying them is always free. If you change your mind, you can resume your plan at any time."],
+                         "Back to SAYIT", _link("/"))
+    return _send(user, db, et, "Your SAYIT cancellation is confirmed", _shell(inner, user))
+
+
+def send_sait_idle_email(user, db, key: str) -> bool:
+    """Seven days without practice. Promotional: only for people who agreed to tips and offers."""
+    et = f"sait_idle_{key}"[:50]
+    if sait_already_sent(db, user.id, et):
+        return True
+    inner = _plain_block(user, "Let&rsquo;s get your voice back into practice.",
+                         ["It has been a week since your last sentence. A few minutes of practice is all it takes to keep your delivery sharp.",
+                          "Choose the sentence you need for your next interview, meeting or conversation, and hear how to say it."], "Practise a sentence", _link("/"), promo=True)
+    return _send(user, db, et, "Let's get your voice back into practice", _shell(inner, user, promo=True), unsubscribe=True)

@@ -55,6 +55,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 from difflib import SequenceMatcher
 from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, func
+from sqlalchemy import text as sql_text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -66,10 +67,10 @@ router = APIRouter(prefix="/voice-model", tags=["voice-model"])
 
 # ══════════════════════════════════════════════════ CONFIG ══════════════════════════════════════════════════
 CONFIG = {
-    "maxChars": int(os.getenv("VM_MAX_CHARS", "20000")),  # safety limit only (a whole speech can be pasted); the real limit is the member's remaining time
+    "maxChars": int(os.getenv("VM_MAX_CHARS", "2000")),   # paid members: most characters in ONE generation (longer text is refused, never cut). Longer speeches are generated in sections.
     "chunkChars": int(os.getenv("VM_CHUNK_CHARS", "700")),   # a long text is split into sections of about this size (at sentence ends) and voiced section by section
     "recKeep": int(os.getenv("VM_REC_KEEP", "200")),         # My Recordings: the latest N non-favourite recordings are kept; favourites are kept for ever
-    "freeChars": 250,                        # guests and free accounts: the first 250 characters are voiced as a free preview
+    "freeChars": int(os.getenv("VM_FREE_CHARS", "150")),   # guests and free accounts: most characters in one free generation (longer text is refused, never cut)
     "charsPerMinute": int(os.getenv("VM_CHARS_PER_MIN", "1000")),   # only to show the balance as minutes (about 1,000 characters of speech = 1 minute)
     "freeSentences": 2,                      # in total: 1 anonymous demo + 1 after sign-up (the demo counts)
     "demoSentences": 1,                      # without any account
@@ -303,12 +304,13 @@ def _ip(request: Request):
     return (fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else "")) or "?"
 
 
-def _clean(sentence, limit=None):
-    s = " ".join(str(sentence or "").split())[:20000]
+def _clean(sentence, limit=None, code="too_long"):
+    """The text is never cut silently: a text over the limit is refused with an error (the limit is checked on the WHOLE text, before anything else)."""
+    s = " ".join(str(sentence or "").split())
     if not s:
         _err(400, "empty")
-    if limit and len(s) > limit:
-        _err(400, "too_long")
+    if len(s) > (limit or 100000):
+        _err(400, code)
     return s
 
 
@@ -1345,6 +1347,16 @@ def _send_kind(es, u, db2, kind, kw):
                                                chars=kw.get("chars", 1000), currency=kw.get("currency", "USD"), auto_renew=kw.get("auto", True))
     if kind == "topup":
         return es.send_sait_topup_email(u, db2, kw["key"], kw["chars"], kw.get("price", ""))
+    if kind == "low":
+        return es.send_sait_low_email(u, db2, kw["key"], kw.get("left", ""))
+    if kind == "empty":
+        return es.send_sait_empty_email(u, db2, kw["key"])
+    if kind == "renew":
+        return es.send_sait_renew_email(u, db2, kw["key"], kw.get("renews", ""), kw.get("price", ""))
+    if kind == "failed":
+        return es.send_sait_failed_email(u, db2, kw["key"])
+    if kind == "cancelled":
+        return es.send_sait_cancelled_email(u, db2, kw["key"], kw.get("until", ""))
     return False
 
 
@@ -1378,6 +1390,72 @@ def emails_check(secret: str = "", send: str = "", to: str = "", db: Session = D
     return info
 
 
+def _academy_paid(db, uid):
+    """True when this person bought Voice Control Academy (the Academy tables live in the same database). Any problem = not bought."""
+    try:
+        return db.execute(sql_text("SELECT 1 FROM academy_access WHERE user_id = :u AND status = 'paid' LIMIT 1"), {"u": uid}).first() is not None
+    except Exception:
+        db.rollback()
+        return False
+
+
+@router.get("/cron/emails")
+def cron_emails(secret: str = "", dry: int = 0, db: Session = Depends(get_db)):
+    """Run every 30 minutes (crontab, see DEPLOY): /voice-model/cron/emails?secret=<CRON_SECRET>
+       1) renewal reminder (weekly plan, 24 hours before)  2) marketing Emails 2-6 (24h, day 3, 5, 7, 10 after sign-up)  3) seven days of inactivity.
+       Renewal reminders are essential account emails. 2-6 and the inactivity email go only to people who agreed to tips and offers, at most one a day, and
+       Academy sales emails stop for anyone who bought the Academy. &dry=1 only counts."""
+    _need_secret(secret)
+    es = _email_module()
+    if es is None or os.getenv("VM_EMAILS", "1") == "0":
+        return {"skipped": True}
+    now, out = _now(), {"renewal": 0, "sequence": 0, "idle": 0, "academy_buyers_skipped": 0}
+    # 1) renewal tomorrow
+    for row in db.query(VmSub).filter(VmSub.plan == "weekly", VmSub.status.in_(["active", "trialing"]), VmSub.cancel_at_period_end == False,    # noqa: E712
+                                      VmSub.period_end > now, VmSub.period_end <= now + timedelta(hours=24)).all():
+        u = db.query(models.User).get(row.user_id)
+        if u and (u.email or "").lower() not in _test_emails():
+            out["renewal"] += 1
+            if not dry:
+                _mail("renew", u.id, key=str(int(_aware(row.period_end).timestamp())), renews=_aware(row.period_end).strftime("%B %d").replace(" 0", " "),
+                      price=f"{os.getenv('VM_PRICE_WEEKLY', '$4.99')} / week")
+    # 2) sequence (one email per person per run; at most one promotional email in 24 hours)
+    back = int(os.getenv("VM_SEQ_DAYS_BACK", "14"))
+    users = db.query(models.User).filter(models.User.created_at >= now - timedelta(days=back), models.User.created_at <= now - timedelta(hours=24)).all()
+    for u in users:
+        if not getattr(u, "marketing_ok", False) or not u.email or es._promo_recent(db, u.id):
+            continue
+        bought = None
+        for n in sorted(es.SEQUENCE_DELAYS):
+            if _aware(u.created_at) + es.SEQUENCE_DELAYS[n] > now:
+                break
+            if es.sait_already_sent(db, u.id, f"sait_seq_{n}"):
+                continue
+            if es.SEQUENCE[n][5]:
+                bought = _academy_paid(db, u.id) if bought is None else bought
+                if bought:
+                    out["academy_buyers_skipped"] += 1
+                    continue
+            out["sequence"] += 1
+            if not dry:
+                es.send_sait_sequence_email(u, db, n)
+            break
+    # 3) seven days without practice
+    last = db.query(VmGen.user_id, func.max(VmGen.created_at)).filter(VmGen.user_id.isnot(None), VmGen.kind.in_(["free", "member"])).group_by(VmGen.user_id) \
+        .having(func.max(VmGen.created_at) <= now - timedelta(days=7)).having(func.max(VmGen.created_at) >= now - timedelta(days=30)).limit(300).all()
+    for uid, at in last:
+        u = db.query(models.User).get(uid)
+        if not u or not getattr(u, "marketing_ok", False) or es._promo_recent(db, u.id) or (u.email or "").lower() in _test_emails():
+            continue
+        key = _aware(at).strftime("%Y%m%d")
+        if es.sait_already_sent(db, u.id, f"sait_idle_{key}"):
+            continue
+        out["idle"] += 1
+        if not dry:
+            es.send_sait_idle_email(u, db, key)
+    return out
+
+
 @router.post("/welcome")
 def welcome_after_signup(user=Depends(get_current_user)):
     """Called by the Say It sign-up page right after an account is created: sends the Say It welcome email (once per person; repeats are skipped)."""
@@ -1401,7 +1479,9 @@ def _mail(kind, user_id, **kw):
                 u = db2.query(models.User).filter(models.User.id == user_id).first()
                 if not u or not u.email:
                     return
-                etype = {"welcome": "sait_welcome", "free_used": "sait_free_used", "sub": f"sait_sub_{kw.get('key', '')}"[:40], "topup": f"sait_topup_{kw.get('key', '')}"[:40]}[kind]
+                etype = {"welcome": "sait_welcome", "free_used": "sait_free_used", "sub": f"sait_sub_{kw.get('key', '')}"[:40], "topup": f"sait_topup_{kw.get('key', '')}"[:40],
+                         "low": f"sait_low_{kw.get('key', '')}"[:50], "empty": f"sait_empty_{kw.get('key', '')}"[:50], "renew": f"sait_renew_{kw.get('key', '')}"[:50],
+                         "failed": f"sait_failed_{kw.get('key', '')}"[:50], "cancelled": f"sait_cancel_{kw.get('key', '')}"[:50]}[kind]
                 if es.sait_already_sent(db2, u.id, etype):
                     return
                 ok = _send_kind(es, u, db2, kind, kw)
@@ -1424,6 +1504,11 @@ def _mail_sub(user, row):
         print(f"[voice-model] email sub: {e}")
 
 
+def _fmt_left(secs):
+    secs = int(secs)
+    return f"{secs // 60} min {secs % 60:02d} sec" if secs >= 60 else f"{secs} seconds"
+
+
 def _first_gen(db, user):
     try:
         return (db.query(func.count(VmGen.id)).filter(VmGen.user_id == user.id).scalar() or 0) <= 1
@@ -1435,9 +1520,16 @@ def _payload(audio, info, **extra):
     return dict({"audio": base64.b64encode(audio).decode(), "mime": "audio/mpeg", "emotion": info.get("emotion"), "context": info.get("context"), "contextKey": info.get("contextKey"), "timing": info.get("timing"), "findings": info.get("findings")}, **extra)
 
 
+def _free_opts(b):
+    """Free trial: the default voice and the automatic context only. Another voice or a chosen context is part of the paid plan."""
+    if str(b.context or "auto").lower() != "auto" or (b.fromCtx or ""):
+        _err(402, "paid_only")
+    return "auto", "female"
+
+
 def _free_check(full, ctx, b, ip):
     """Spelling / unfinished-sentence check for the free preview (only when the whole text fits in the preview, so a cut is never mistaken for an unfinished sentence)."""
-    if len(full) > CONFIG["freeChars"] or not _rate_ok("prep:" + ip, 60, 600):
+    if not _rate_ok("prep:" + ip, 60, 600):
         return None
     try:
         return _plan_text(full, ctx, bool(b.keep), bool(b.noSuggest))
@@ -1626,9 +1718,9 @@ def demo(b: DemoIn, request: Request, db: Session = Depends(get_db)):
     anon = _anon(b.anon)
     if not anon:
         _err(400, "bad_request")
-    full = _clean(b.sentence)
-    text = _preview(full)
-    ctx, vc = _opts(b.context, b.voice)
+    full = _clean(b.sentence, CONFIG["freeChars"], "too_long_free")
+    text = full
+    ctx, vc = _free_opts(b)
     ip = _ip(request)
     pre = _free_check(full, ctx, b, ip)
     if pre:
@@ -1637,9 +1729,6 @@ def demo(b: DemoIn, request: Request, db: Session = Depends(get_db)):
         text = pre["text"]
     h = _hash(f"{text}|{ctx}")
     used = _demo_used(db, anon)
-    prev = _opts(b.fromCtx, vc)[0]
-    if b.fromCtx and prev != ctx and _hash(f"{text}|{prev}") in used:
-        h = _hash(f"{text}|{prev}")                  # context correction of the demo sentence just heard: free
     if h not in used:                                # a replay of a sentence already heard never meets the rate limit
         _rate_guard(("anon:" + anon, CONFIG["rateLimit"]["count"]), ("ip:" + ip, CONFIG["rateLimit"]["ipCount"]))
     if h not in used:
@@ -1662,9 +1751,9 @@ def demo(b: DemoIn, request: Request, db: Session = Depends(get_db)):
 
 @router.post("/free")
 def free(b: FreeIn, request: Request, user=Depends(get_current_user), db: Session = Depends(get_db)):
-    full = _clean(b.sentence)
-    text = _preview(full)
-    ctx, vc = _opts(b.context, b.voice)
+    full = _clean(b.sentence, CONFIG["freeChars"], "too_long_free")
+    text = full
+    ctx, vc = _free_opts(b)
     ip = _ip(request)
     pre = _free_check(full, ctx, b, ip)
     if pre:
@@ -1673,11 +1762,6 @@ def free(b: FreeIn, request: Request, user=Depends(get_current_user), db: Sessio
         text = pre["text"]
     h = _hash(f"{text}|{ctx}")
     used = _free_used(db, user, b.anon)
-    prev = _opts(b.fromCtx, vc)[0]
-    h_prev = _hash(f"{text}|{prev}") if b.fromCtx and prev != ctx else None
-    correction = bool(h_prev and h_prev in used)         # same sentence, another context, right after hearing it: free
-    if correction:
-        h = h_prev
     if h not in used:                                # a replay of a free sentence never meets the rate limit
         _rate_guard((f"user:{user.id}", CONFIG["rateLimit"]["count"]), ("ip:" + ip, CONFIG["rateLimit"]["ipCount"]))
     if h not in used and len(used) >= CONFIG["freeSentences"]:
@@ -2128,11 +2212,15 @@ def _handle_event(db, ev):
         elif obj.get("mode") == "payment" and obj.get("payment_status") == "paid":
             _credit_topup(db, user, obj)
     elif typ in ("customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted"):
-        _update_row_from_sub(db, obj)
+        row = _update_row_from_sub(db, obj)
+        if row and typ == "customer.subscription.deleted":
+            _mail("cancelled", row.user_id, key=str(row.sub_id or row.id)[-12:], until="")
     elif typ in ("invoice.paid", "invoice.payment_failed", "invoice.payment_succeeded"):
         sub = obj.get("subscription") or (((obj.get("parent") or {}).get("subscription_details") or {}).get("subscription"))
         if sub:
-            _update_row_from_sub(db, _stripe("GET", f"/subscriptions/{sub if isinstance(sub, str) else sub['id']}"))
+            row = _update_row_from_sub(db, _stripe("GET", f"/subscriptions/{sub if isinstance(sub, str) else sub['id']}"))
+            if row and typ == "invoice.payment_failed":
+                _mail("failed", row.user_id, key=str(obj.get("id") or int(time.time()))[-12:])
 
 
 @router.post("/stripe-webhook")
@@ -2165,6 +2253,9 @@ def _set_cancel(db, user, flag):
     except Exception as e:
         print(f"[voice-model] cancel failed: {e}")
         _err(502, "stripe_unavailable")
+    if flag:
+        until = _aware(row.period_end).strftime("%B %d, %Y").replace(" 0", " ") if row.period_end else ""
+        _mail("cancelled", user.id, key=str(row.sub_id)[-12:], until=until)
     return _me(db, user)
 
 
@@ -2276,6 +2367,16 @@ def generate(b: GenIn, request: Request, user=Depends(get_current_user), db: Ses
     _note_interest(db, user.id, info.get("contextKey"))
     rec_id, req = _rec_after(db, user, grow.id, h, original, text, info, req, audio)
     chars_left, secs_left = _left(db, user)
+    if not repeat and (user.email or "").lower() not in _test_emails():
+        try:
+            win = _allow(db, user)
+            wkey = win[0].strftime("%Y%m%d")
+            if chars_left <= 0:
+                _mail("empty", user.id, key=wkey)
+            elif _used_today(db, user) >= 0.8 * win[1] and _topup_balance(db, user) == 0:
+                _mail("low", user.id, key=wkey, left=_fmt_left(secs_left))
+        except Exception as e:
+            print(f"[voice-model] usage mail: {e}")
     extra = {"usedToday": _used_today(db, user), "dailyLimit": _allow(db, user)[1], "topupLeft": _topup_balance(db, user),
              "remainingChars": chars_left, "remainingSeconds": secs_left, "chargedSeconds": _secs(len(text)) if not repeat else 0, "recId": rec_id}
     if pre["corrected"]:
