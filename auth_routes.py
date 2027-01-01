@@ -12,6 +12,7 @@ from urllib.parse import quote, urlencode
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -42,6 +43,12 @@ def _ip(request: Request) -> str:
     return (request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "?"))
 
 
+def _by_email(db: Session, email: str):
+    """One person = one account, whatever the capitalisation of the e-mail (Google gives lower case). A paid subscription is stored under this account."""
+    e = str(email or "").strip().lower()
+    return db.query(models.User).filter(func.lower(models.User.email) == e).first() if e else None
+
+
 def _after_signup(user_id: int, method: str = "email"):
     """Welcome email to the customer + "new user" notice to the admin, in the background so signing up is never slowed down."""
     def work():
@@ -61,9 +68,9 @@ def _after_signup(user_id: int, method: str = "email"):
 @router.post("/register", response_model=schemas.Token)
 def register(user_data: schemas.UserCreate, request: Request, db: Session = Depends(get_db)):
     _limit(_ip(request))
-    if db.query(models.User).filter(models.User.email == user_data.email).first():
+    if _by_email(db, user_data.email):
         raise HTTPException(status_code=400, detail="This email is already registered. Please log in.")
-    user = models.User(name=user_data.name, email=user_data.email, password_hash=auth.hash_password(user_data.password),
+    user = models.User(name=user_data.name, email=user_data.email.strip().lower(), password_hash=auth.hash_password(user_data.password),
                        marketing_ok=bool(user_data.marketing), signup_source="sayit")
     db.add(user)
     try:
@@ -79,7 +86,7 @@ def register(user_data: schemas.UserCreate, request: Request, db: Session = Depe
 @router.post("/login", response_model=schemas.Token)
 def login(user_data: schemas.UserLogin, request: Request, db: Session = Depends(get_db)):
     _limit(_ip(request), 30)
-    user = db.query(models.User).filter(models.User.email == user_data.email).first()
+    user = _by_email(db, user_data.email)
     if not user or not auth.verify_password(user_data.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
     return {"access_token": auth.create_access_token({"sub": str(user.id)}), "token_type": "bearer", "user": user}
@@ -150,7 +157,7 @@ def google_callback(request: Request, code: str = "", state: str = "", error: st
     email = str(info.get("email") or "").strip().lower()
     if not email or not info.get("email_verified"):
         return RedirectResponse(f"{back}/login?error=google")
-    user = db.query(models.User).filter(models.User.email == email).first()
+    user = _by_email(db, email)
     created = False
     if not user:
         name = " ".join(str(info.get("name") or email.split("@")[0]).split())[:80]
@@ -161,7 +168,7 @@ def google_callback(request: Request, code: str = "", state: str = "", error: st
             created = True
         except IntegrityError:
             db.rollback()
-            user = db.query(models.User).filter(models.User.email == email).first()
+            user = _by_email(db, email)
         if user:
             db.refresh(user)
     if not user:

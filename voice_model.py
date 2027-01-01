@@ -4,7 +4,12 @@ SAYIT AI: "How should I say this?"  (audio-only speech modelling)         voice_
 main.py:   import voice_model      app.include_router(voice_model.router)   (already done in this project)
 env:       ELEVENLABS_API_KEY   (text-to-speech)
            OPENAI_API_KEY       (already exists; used for the small sentence-interpretation model + free moderation)
-           STRIPE_SECRET_KEY    (restricted key: Checkout Sessions = read, Subscriptions = write, Customers = read)
+           STRIPE_SECRET_KEY    (restricted key: Checkout Sessions = read (write if you use STRIPE_PRICE_*), Subscriptions = write, Customers = read)
+           STRIPE_WEBHOOK_SECRET  (whsec_... of the webhook endpoint  https://api.sayitai.tech/voice-model/stripe-webhook ; events: checkout.session.completed,
+                                  checkout.session.async_payment_succeeded, customer.subscription.created/updated/deleted, invoice.paid, invoice.payment_failed)
+           SAYIT_URL            (https://sayitai.tech: where Stripe sends the customer back; used only when the server creates the checkout itself)
+           STRIPE_PRICE_WEEKLY / STRIPE_PRICE_MONTHLY / STRIPE_PRICE_PACK_5 / _15 / _30   (optional: price ids. When set, checkout is created by the server with the sayitai.tech
+                                  return URLs and an active subscriber can never be sent to pay twice; when empty the page uses the Stripe Payment Links)
 knowledge:  voice_playbook.md + voice_examples.json  (same folder as this file; the Voice Control book's methodology. Edit them, no code change needed)
 elevenlabs key permissions: Text to Speech (required) + Voices: read (optional; lets the code replace a missing voice automatically)
 voices:     voice_approved.json (optional) = {"approved": ["heather_f", "george_m", ...]}  only these voices are ever used; nothing falls back to an unapproved voice
@@ -48,6 +53,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, Text, func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import models
@@ -1420,8 +1426,76 @@ def _save_sub(db, user, s):
     for k, v in _sub_fields(s).items():
         setattr(row, k, v)
     row.checked_at = _now()
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:                                   # the webhook and the page saved the same subscription at the same moment
+        db.rollback()
+        row = db.query(VmSub).filter(VmSub.user_id == user.id).first()
+        for k, v in _sub_fields(s).items():
+            setattr(row, k, v)
+        row.checked_at = _now()
+        db.commit()
     return row
+
+
+def _apply_sub(db, user, s):
+    """Saves a Stripe subscription for the account. Returns (row, duplicate). The subscription belongs to the account (user id) in our database.
+    A SECOND active subscription for an account that already has one is cancelled at Stripe at once (no more charges) and the first one is kept."""
+    row = db.query(VmSub).filter(VmSub.user_id == user.id).first()
+    new_id = s.get("id")
+    if row and row.sub_id and new_id and row.sub_id != new_id and s.get("status") in ("active", "trialing"):
+        row = _refresh(db, row, force=True)
+        if _active(row):
+            try:
+                _stripe("DELETE", f"/subscriptions/{new_id}")
+            except Exception as e:
+                print(f"[voice-model] could not cancel the duplicate subscription {new_id}: {e}")
+            print(f"[voice-model] DUPLICATE subscription {new_id} for user {user.id} (already has {row.sub_id}): cancelled. Refund the extra payment in Stripe if one was taken.")
+            return row, True
+    return _save_sub(db, user, s), False
+
+
+def _user_for_session(db, cs):
+    """The account a Stripe checkout belongs to: the user id we put in client_reference_id, else the e-mail used at checkout."""
+    ref = str(cs.get("client_reference_id") or "")
+    u = db.query(models.User).filter(models.User.id == int(ref)).first() if ref.isdigit() else None
+    if not u:
+        email = ((cs.get("customer_details") or {}).get("email") or cs.get("customer_email") or "").strip().lower()
+        if email:
+            u = db.query(models.User).filter(func.lower(models.User.email) == email).first()
+    return u
+
+
+def _find_stripe_sub(user):
+    """Looks for a live subscription under the account's e-mail (any capitalisation). Returns the Stripe subscription or None."""
+    best = None
+    for em in {user.email, (user.email or "").lower()}:
+        if not em:
+            continue
+        for c in _stripe("GET", "/customers", params={"email": em, "limit": 10}).get("data", []):
+            for s in _stripe("GET", "/subscriptions", params={"customer": c["id"], "status": "all", "limit": 10}).get("data", []):
+                if s.get("status") in ("active", "trialing", "past_due"):
+                    best = s if not best or s.get("created", 0) > best.get("created", 0) else best
+    return best
+
+
+_autosync_at = {}
+
+
+def _autosync(db, user):
+    """Whenever an account without an active subscription opens the page (sign-in, another device, a lost browser session) we quietly look at Stripe,
+    at most every 15 minutes per account, so a paid customer is always recognised and never asked to pay again."""
+    now = time.time()
+    if now - _autosync_at.get(user.id, 0) < 900:
+        return
+    _autosync_at[user.id] = now
+    try:
+        s = _find_stripe_sub(user)
+        if s:
+            _apply_sub(db, user, s)
+    except Exception as e:
+        db.rollback()
+        print(f"[voice-model] autosync: {e}")
 
 
 def _active(row):
@@ -1492,8 +1566,11 @@ def _topup_balance(db, user):
     return max(0, int(bought) - int(spent))
 
 
-def _me(db, user, anon=None):
+def _me(db, user, anon=None, auto=False):
     row = _refresh(db, db.query(VmSub).filter(VmSub.user_id == user.id).first())
+    if auto and not _active(row):
+        _autosync(db, user)
+        row = db.query(VmSub).filter(VmSub.user_id == user.id).first()
     act = _active(row)
     tomorrow = (_now() + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     return {
@@ -1505,16 +1582,36 @@ def _me(db, user, anon=None):
         "maxChars": CONFIG["maxChars"], "freeLeft": _free_left(db, user, anon), "voicePref": _voice_pref(db, user),
         "topupLeft": _topup_balance(db, user), "charsPerMinute": CONFIG["charsPerMinute"], "freeChars": CONFIG["freeChars"],
         "packs": [{"minutes": p["minutes"], "chars": p["chars"], "price": p["price"]} for p in _packs()],
+        "checkout": bool(os.getenv("STRIPE_PRICE_WEEKLY") and os.getenv("STRIPE_PRICE_MONTHLY")),
     }
 
 
 @router.get("/me")
 def me(anon: str = "", user=Depends(get_current_user), db: Session = Depends(get_db)):
-    return _me(db, user, anon)
+    return _me(db, user, anon, auto=True)
 
 
 class TopupClaimIn(BaseModel):
     sessionId: str
+
+
+def _credit_topup(db, user, cs):
+    """Credits the characters of a paid one-time checkout, exactly once per Stripe session. Returns (chars, price) or None when it was already credited."""
+    sid = str(cs.get("id") or "")
+    if not sid or db.query(VmTopup).filter(VmTopup.session_id == sid).first():
+        return None
+    cents = int(cs.get("amount_total") or 0)
+    if cents <= 0:
+        _err(402, "not_paid")
+    chars, price = _pack_for(cents)                   # which pack was bought is read from the amount paid
+    db.add(VmTopup(user_id=user.id, session_id=sid, chars=chars))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return None
+    _mail("topup", user.id, key=sid[-12:], chars=chars, price=price)
+    return chars, price
 
 
 @router.post("/topup/claim")
@@ -1531,13 +1628,7 @@ def topup_claim(b: TopupClaimIn, user=Depends(get_current_user), db: Session = D
         email = ((cs.get("customer_details") or {}).get("email") or cs.get("customer_email") or "").lower()
         if not same_user and email != (user.email or "").lower():
             _err(403, "not_yours")
-        cents = int(cs.get("amount_total") or 0)
-        if cents <= 0:
-            _err(402, "not_paid")
-        chars, price = _pack_for(cents)               # which pack was bought is read from the amount paid
-        db.add(VmTopup(user_id=user.id, session_id=sid, chars=chars))
-        db.commit()
-        _mail("topup", user.id, key=sid[-12:], chars=chars, price=price)
+        _credit_topup(db, user, cs)
     except HTTPException:
         raise
     except Exception as e:
@@ -1554,7 +1645,8 @@ class ClaimIn(BaseModel):
 
 @router.post("/claim")
 def claim(b: ClaimIn, user=Depends(get_current_user), db: Session = Depends(get_db)):
-    """Called when Stripe sends the customer back to the page with ?session_id=... (Payment Link redirect)."""
+    """Called when Stripe sends the customer back to the page with ?session_id=... The subscription is saved under the signed-in account."""
+    dup = False
     try:
         cs = _stripe("GET", f"/checkout/sessions/{b.sessionId}")
         if cs.get("status") != "complete" or not cs.get("subscription"):
@@ -1565,34 +1657,148 @@ def claim(b: ClaimIn, user=Depends(get_current_user), db: Session = Depends(get_
             _err(403, "not_yours")
         sub = cs["subscription"]
         s = _stripe("GET", f"/subscriptions/{sub if isinstance(sub, str) else sub['id']}")
-        _mail_sub(user, _save_sub(db, user, s))
+        row, dup = _apply_sub(db, user, s)
+        if not dup:
+            _mail_sub(user, row)
     except HTTPException:
         raise
     except Exception as e:
         print(f"[voice-model] claim failed: {e}")
         _err(502, "stripe_unavailable")
-    return _me(db, user)
+    return dict(_me(db, user), duplicateCancelled=dup)
 
 
 @router.post("/sync")
 def sync(user=Depends(get_current_user), db: Session = Depends(get_db)):
-    """"I already paid": looks for an active subscription under the account's email."""
+    """"I already paid": restores access from Stripe (by the account's e-mail). An account that is already active is simply confirmed."""
+    row = _refresh(db, db.query(VmSub).filter(VmSub.user_id == user.id).first())
+    if _active(row):
+        return _me(db, user)
     try:
-        custs = _stripe("GET", "/customers", params={"email": user.email, "limit": 10}).get("data", [])
-        best = None
-        for c in custs:
-            for s in _stripe("GET", "/subscriptions", params={"customer": c["id"], "status": "all", "limit": 10}).get("data", []):
-                if s.get("status") in ("active", "trialing", "past_due"):
-                    best = s if not best or s.get("created", 0) > best.get("created", 0) else best
+        best = _find_stripe_sub(user)
         if not best:
             _err(404, "no_subscription")
-        _mail_sub(user, _save_sub(db, user, best))
+        row, dup = _apply_sub(db, user, best)
+        if not dup:
+            _mail_sub(user, row)
     except HTTPException:
         raise
     except Exception as e:
         print(f"[voice-model] sync failed: {e}")
         _err(502, "stripe_unavailable")
     return _me(db, user)
+
+
+class CheckoutIn(BaseModel):
+    kind: Optional[str] = "plan"             # plan | pack
+    plan: Optional[str] = "monthly"
+    minutes: Optional[int] = 0
+
+
+@router.post("/checkout")
+def checkout(b: CheckoutIn, user=Depends(get_current_user), db: Session = Depends(get_db)):
+    """Optional: the server opens the Stripe checkout itself (needs STRIPE_PRICE_*). Return URLs always point to sayitai.tech, and an account that already
+    has an active subscription can never open a second one (409 already_subscribed)."""
+    row = _refresh(db, db.query(VmSub).filter(VmSub.user_id == user.id).first())
+    site = (os.getenv("SAYIT_URL") or "https://sayitai.tech").rstrip("/")
+    if b.kind == "pack":
+        if not _active(row):
+            _err(402, "no_subscription")
+        price = os.getenv(f"STRIPE_PRICE_PACK_{int(b.minutes or 0)}")
+        data = {"mode": "payment", "success_url": site + "/?topup=1&session_id={CHECKOUT_SESSION_ID}", "cancel_url": site + "/"}
+    else:
+        if _active(row):
+            _err(409, "already_subscribed")
+        if b.plan not in ("weekly", "monthly"):
+            _err(400, "bad_request")
+        price = os.getenv(f"STRIPE_PRICE_{b.plan.upper()}")
+        data = {"mode": "subscription", "success_url": site + "/?session_id={CHECKOUT_SESSION_ID}", "cancel_url": site + "/"}
+    if not price:
+        _err(503, "checkout_unavailable")
+    data.update({"line_items[0][price]": price, "line_items[0][quantity]": "1", "client_reference_id": str(user.id)})
+    if row and row.customer_id:
+        data["customer"] = row.customer_id
+    else:
+        data["customer_email"] = user.email
+    try:
+        cs = _stripe("POST", "/checkout/sessions", data=data)
+    except Exception as e:
+        print(f"[voice-model] checkout failed: {e}")
+        _err(502, "stripe_unavailable")
+    return {"url": cs.get("url")}
+
+
+# ───────────────────────────── Stripe webhook: the server itself learns about every payment, renewal, cancellation ─────────────────────────────
+def _verify_stripe_sig(payload: bytes, header: str, secret: str, tolerance: int = 300) -> bool:
+    ts, sigs = None, []
+    for part in (header or "").split(","):
+        k, _, v = part.strip().partition("=")
+        if k == "t":
+            ts = v
+        elif k == "v1":
+            sigs.append(v)
+    if not ts or not sigs or not ts.isdigit() or abs(time.time() - int(ts)) > tolerance:
+        return False
+    exp = hmac.new(secret.encode(), ts.encode() + b"." + payload, hashlib.sha256).hexdigest()
+    return any(hmac.compare_digest(exp, x) for x in sigs)
+
+
+def _update_row_from_sub(db, s):
+    """A subscription changed at Stripe (renewal, cancellation, failed payment): update the stored row (found by subscription id, else customer id)."""
+    row = db.query(VmSub).filter(VmSub.sub_id == s.get("id")).first() or \
+        (db.query(VmSub).filter(VmSub.customer_id == s.get("customer")).first() if s.get("customer") else None)
+    if not row:
+        return None
+    if row.sub_id and s.get("id") and row.sub_id != s["id"] and _active(row):
+        return row                                   # an old or duplicate subscription: the account's current one stays
+    for k, v in _sub_fields(s).items():
+        setattr(row, k, v)
+    row.checked_at = _now()
+    db.commit()
+    return row
+
+
+def _handle_event(db, ev):
+    typ, obj = ev.get("type", ""), (ev.get("data") or {}).get("object") or {}
+    if typ in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
+        user = _user_for_session(db, obj)
+        if not user:
+            print(f"[voice-model] webhook: checkout {obj.get('id')} matches no account (client_reference_id={obj.get('client_reference_id')})")
+            return
+        if obj.get("mode") == "subscription" and obj.get("subscription"):
+            sub = obj["subscription"]
+            s = _stripe("GET", f"/subscriptions/{sub if isinstance(sub, str) else sub['id']}")
+            row, dup = _apply_sub(db, user, s)
+            if not dup:
+                _mail_sub(user, row)
+        elif obj.get("mode") == "payment" and obj.get("payment_status") == "paid":
+            _credit_topup(db, user, obj)
+    elif typ in ("customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted"):
+        _update_row_from_sub(db, obj)
+    elif typ in ("invoice.paid", "invoice.payment_failed", "invoice.payment_succeeded"):
+        sub = obj.get("subscription") or (((obj.get("parent") or {}).get("subscription_details") or {}).get("subscription"))
+        if sub:
+            _update_row_from_sub(db, _stripe("GET", f"/subscriptions/{sub if isinstance(sub, str) else sub['id']}"))
+
+
+@router.post("/stripe-webhook")
+async def stripe_webhook(request: Request, db: Session = Depends(get_db)):
+    secret = os.getenv("STRIPE_WEBHOOK_SECRET")
+    if not secret:
+        _err(503, "webhook_not_configured")
+    body = await request.body()
+    if not _verify_stripe_sig(body, request.headers.get("stripe-signature", ""), secret):
+        _err(400, "bad_signature")
+    try:
+        ev = json.loads(body)
+        _handle_event(db, ev)
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        print(f"[voice-model] webhook {type(e).__name__}: {e}")
+        _err(500, "webhook_failed")                 # Stripe will retry
+    return {"received": True}
 
 
 def _set_cancel(db, user, flag):
@@ -1638,7 +1844,7 @@ def generate(b: GenIn, request: Request, user=Depends(get_current_user), db: Ses
     h = _hash(f"{text}|{ctx}")          # a different context is new audio, so it counts again; switching the voice for the same sentence is free
     today = _today()
     seen = lambda hh: db.query(VmGen).filter(VmGen.kind == "member", VmGen.user_id == user.id, VmGen.text_hash == hh, VmGen.created_at >= today).first()
-    repeat = seen(h)
+    repeat = seen(h) or db.query(VmGen).filter(VmGen.kind == "free", VmGen.user_id == user.id, VmGen.text_hash == h).first()   # a sentence heard before subscribing is a free replay
     prev = _opts(b.fromCtx, vc)[0]
     if not repeat and b.fromCtx and prev != ctx:
         repeat = seen(_hash(f"{text}|{prev}"))          # correcting the context of a sentence just heard is free
