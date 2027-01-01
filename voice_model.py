@@ -74,6 +74,7 @@ CONFIG = {
     "freeSentences": 2,                      # in total: 1 anonymous demo + 1 after sign-up (the demo counts)
     "demoSentences": 1,                      # without any account
     "demoPerIpDay": int(os.getenv("VM_DEMO_PER_IP_DAY", "12")),   # anonymous demos allowed per IP per day
+    "weeklyChars": int(os.getenv("VM_WEEKLY_CHARS", "5000")),   # the $4.99 WEEKLY plan: 5 minutes (300 s) per billing week; resets when the weekly renewal is paid
     "dailyChars": 1000,                      # paid plans (weekly and monthly): characters of NEW audio per day (UTC)
     "rateLimit": {"count": int(os.getenv("VM_RATE_COUNT", "40")), "ipCount": int(os.getenv("VM_RATE_IP_COUNT", "120")), "seconds": 600},   # NEW generations per window (per person / per IP). Replays never count.
     "freeIpUsersPerDay": 5,                  # max different accounts that may use the free sentences from one IP per day
@@ -1418,7 +1419,7 @@ def _mail_sub(user, row):
         price = f"{os.getenv(env, amount) if env else amount} / {per}"
         renews = _aware(row.period_end).strftime("%B %d, %Y").replace(" 0", " ") if row.period_end else ""
         _mail("sub", user.id, key=str(row.sub_id or row.id)[-12:], plan=label, price=price, renews=renews,
-              chars=CONFIG["dailyChars"], currency=os.getenv("VM_CURRENCY", "USD"), auto=not bool(row.cancel_at_period_end))
+              chars=CONFIG["weeklyChars"] if row.plan == "weekly" else CONFIG["dailyChars"], currency=os.getenv("VM_CURRENCY", "USD"), auto=not bool(row.cancel_at_period_end))
     except Exception as e:
         print(f"[voice-model] email sub: {e}")
 
@@ -1855,10 +1856,29 @@ def _refresh(db, row, force=False):
     return row
 
 
+def _test_emails():
+    return {x.strip().lower() for x in os.getenv("VM_TEST_EMAILS", "").split(",") if x.strip()}
+
+
+def _allow(db, user):
+    """(window start, characters allowed in the window, when the window ends).
+    Weekly plan: the current billing week (ends at Stripe's current_period_end, so a paid renewal starts a fresh 5 minutes).
+    Monthly plan: each UTC day. Test accounts (VM_TEST_EMAILS) have their own big daily allowance (VM_TEST_CHARS) and never touch customer limits."""
+    tomorrow = _today() + timedelta(days=1)
+    if (user.email or "").lower() in _test_emails():
+        return _today(), int(os.getenv("VM_TEST_CHARS", "237000")), tomorrow
+    row = db.query(VmSub).filter(VmSub.user_id == user.id).first()
+    if row and row.plan == "weekly":
+        end = _aware(row.period_end) or (_now() + timedelta(days=7))
+        return end - timedelta(days=7), CONFIG["weeklyChars"], end
+    return _today(), CONFIG["dailyChars"], tomorrow
+
+
 def _used_today(db, user):
-    today = _now().replace(hour=0, minute=0, second=0, microsecond=0)
+    """Characters used in the current allowance window (a day, or the billing week for the weekly plan)."""
+    since = _allow(db, user)[0]
     return int(db.query(func.coalesce(func.sum(VmGen.counted_chars), 0)).filter(
-        VmGen.kind == "member", VmGen.user_id == user.id, VmGen.created_at >= today).scalar() or 0)
+        VmGen.kind == "member", VmGen.user_id == user.id, VmGen.created_at >= since).scalar() or 0)
 
 
 def _voice_pref(db, user):
@@ -1910,8 +1930,8 @@ def _me(db, user, anon=None, auto=False):
         "plan": row.plan if row else None, "status": row.status if row else None,
         "renewsAt": int(_aware(row.period_end).timestamp() * 1000) if row and row.period_end else None,
         "cancelAtPeriodEnd": bool(row.cancel_at_period_end) if row else False,
-        "usedToday": _used_today(db, user), "dailyLimit": CONFIG["dailyChars"], "resetsAt": int(tomorrow.timestamp() * 1000),
-        "remainingChars": _left(db, user)[0], "remainingSeconds": _left(db, user)[1], "dailySeconds": _secs(CONFIG["dailyChars"]), "topupSeconds": _secs(_topup_balance(db, user)),
+        "usedToday": _used_today(db, user), "dailyLimit": _allow(db, user)[1], "resetsAt": int(_allow(db, user)[2].timestamp() * 1000), "window": "week" if (row and row.plan == "weekly" and (user.email or "").lower() not in _test_emails()) else "day",
+        "remainingChars": _left(db, user)[0], "remainingSeconds": _left(db, user)[1], "dailySeconds": _secs(_allow(db, user)[1]), "topupSeconds": _secs(_topup_balance(db, user)),
         "saveHistory": _rec_save_pref(db, user.id),
         "maxChars": CONFIG["maxChars"], "freeLeft": _free_left(db, user, anon), "voicePref": _voice_pref(db, user),
         "topupLeft": _topup_balance(db, user), "charsPerMinute": CONFIG["charsPerMinute"], "freeChars": CONFIG["freeChars"],
@@ -2184,7 +2204,7 @@ def _release(db, grow):
 
 def _overdrawn(db, user):
     """True if the member's rows add up to more than the daily allowance plus the bought time (two parallel requests that both passed the check)."""
-    if _used_today(db, user) > CONFIG["dailyChars"]:
+    if _used_today(db, user) > _allow(db, user)[1]:
         return True
     bought = db.query(func.coalesce(func.sum(VmTopup.chars), 0)).filter(VmTopup.user_id == user.id).scalar() or 0
     spent = db.query(func.coalesce(func.sum(VmTopupUse.chars), 0)).filter(VmTopupUse.user_id == user.id).scalar() or 0
@@ -2192,7 +2212,7 @@ def _overdrawn(db, user):
 
 
 def _left(db, user):
-    chars = max(0, CONFIG["dailyChars"] - _used_today(db, user)) + _topup_balance(db, user)
+    chars = max(0, _allow(db, user)[1] - _used_today(db, user)) + _topup_balance(db, user)
     return chars, _secs(chars)
 
 
@@ -2226,7 +2246,7 @@ def generate(b: GenIn, request: Request, user=Depends(get_current_user), db: Ses
     # 2) reserve the time BEFORE any audio is made: one member can never spend the same seconds twice (two tabs, fast clicks, retries)
     with _ulock(user.id):
         used = _used_today(db, user)
-        daily_left = max(0, CONFIG["dailyChars"] - used)
+        daily_left = max(0, _allow(db, user)[1] - used)
         bal = _topup_balance(db, user)
         if not repeat and len(text) > daily_left + bal:
             _err(403, "daily_limit")
@@ -2256,7 +2276,7 @@ def generate(b: GenIn, request: Request, user=Depends(get_current_user), db: Ses
     _note_interest(db, user.id, info.get("contextKey"))
     rec_id, req = _rec_after(db, user, grow.id, h, original, text, info, req, audio)
     chars_left, secs_left = _left(db, user)
-    extra = {"usedToday": _used_today(db, user), "dailyLimit": CONFIG["dailyChars"], "topupLeft": _topup_balance(db, user),
+    extra = {"usedToday": _used_today(db, user), "dailyLimit": _allow(db, user)[1], "topupLeft": _topup_balance(db, user),
              "remainingChars": chars_left, "remainingSeconds": secs_left, "chargedSeconds": _secs(len(text)) if not repeat else 0, "recId": rec_id}
     if pre["corrected"]:
         extra["corrected"] = pre["corrected"]

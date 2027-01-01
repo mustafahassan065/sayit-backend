@@ -267,7 +267,7 @@ def send_sait_subscription_email(user: models.User, db: Session, key: str, plan_
     except (TypeError, ValueError):
         chars_txt = "1,000 characters"
     rows = [("Weekly plan" if str(plan_label).lower().startswith("week") else f"{plan_label} plan", price_txt),
-            ("Daily allowance", chars_txt), ("Replays", "Unlimited")]
+            ("Weekly allowance" if str(plan_label).lower().startswith("week") else "Daily allowance", chars_txt), ("Replays", "Unlimited")]
     if renews_text:
         rows.append(("Next renewal" if auto_renew else "Access until", renews_text))
     cell = f"padding:11px 0;border-bottom:1px solid {_LINE};font-family:{_SANS};font-size:15px;"
